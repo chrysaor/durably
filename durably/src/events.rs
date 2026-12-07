@@ -12,9 +12,11 @@ use sqlx::{PgConnection, PgExecutor, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The SQL that creates the table of this crate, oldest first. Apply each
-/// once, in order, with the migration tool of the application. The table is
-/// created in the first schema of the connection's `search_path`.
+/// The SQL that creates the table of this module, oldest first. Apply each
+/// once, in order, with the migration tool of the application, or take
+/// [`crate::migrations`] for the SQL of every module the features turn on.
+/// The table is created in the first schema of the connection's
+/// `search_path`.
 pub const MIGRATIONS: &[&str] = &[include_str!(
     "../migrations/events/0001_create_durably_event.sql"
 )];
@@ -392,7 +394,7 @@ pub async fn append(
         let written = insert(conn, stream, order, head.version + 1, rest).await?;
         if usize::try_from(written) != Ok(rest.len()) {
             return Err(AppendError::Database(sqlx::Error::Protocol(format!(
-                "durably-events wrote {written} of the {} events that follow the first",
+                "durably::events wrote {written} of the {} events that follow the first",
                 rest.len()
             ))));
         }

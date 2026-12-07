@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-pub use crate::worker::{Backoff, BoxError, Panics};
+pub use crate::worker::{Backoff, BoxError, Panicked, Panics};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -12,9 +12,11 @@ use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-/// The SQL that creates the tables of this crate, oldest first. Apply each
-/// once, in order, with the migration tool of the application. The tables
-/// are created in the first schema of the connection's `search_path`.
+/// The SQL that creates the tables of this module, oldest first. Apply each
+/// once, in order, with the migration tool of the application, or take
+/// [`crate::migrations`] for the SQL of every module the features turn on.
+/// The tables are created in the first schema of the connection's
+/// `search_path`.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/outbox/0001_create_durably_outbox.sql"),
     include_str!("../migrations/outbox/0002_durably_outbox_published_at.sql"),
@@ -41,7 +43,7 @@ pub mod failpoints {
     /// The retry of the failed message is committed.
     pub const AFTER_RETRY: &str = "outbox-after-retry";
 
-    /// Every fail point of this crate, in the order a dispatcher passes them.
+    /// Every fail point of this module, in the order a dispatcher passes them.
     pub const ALL: &[&str] = &[
         BEFORE_CLAIM,
         BEFORE_SEND,

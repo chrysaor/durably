@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-pub use crate::worker::{Backoff, BoxError, Panics};
+pub use crate::worker::{Backoff, BoxError, Panicked, Panics};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -12,9 +12,11 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
-/// The SQL that creates the tables of this crate, oldest first. Apply each
-/// once, in order, with the migration tool of the application. The tables
-/// are created in the first schema of the connection's `search_path`.
+/// The SQL that creates the tables of this module, oldest first. Apply each
+/// once, in order, with the migration tool of the application, or take
+/// [`crate::migrations`] for the SQL of every module the features turn on.
+/// The tables are created in the first schema of the connection's
+/// `search_path`.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/deadline/0001_create_durably_deadline.sql"),
     include_str!("../migrations/deadline/0002_durably_deadline_first_due_at.sql"),

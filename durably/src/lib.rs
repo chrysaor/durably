@@ -9,11 +9,11 @@
 //! | `inbox` | [`inbox`] | Drops repeated messages, in the transaction that handles them. |
 //! | `deadline` | [`deadline`] | Stores deadlines in your transaction and runs each due one through your handler. |
 //! | `saga` | [`saga`] | Runs state machines whose steps each commit in one transaction with their messages and deadline. |
-//!
 //! | `events` | [`events`] | Appends events to streams in your transaction and reads every event in an order that never skips one. |
 //!
-//! Apply the `MIGRATIONS` of each part you use, in the order outbox, inbox,
-//! deadline, saga, events.
+//! The tables come from the `MIGRATIONS` of each module. [`migrations`]
+//! returns those of every module the features turn on, in the order they
+//! apply: outbox, inbox, deadline, saga, events.
 #![warn(missing_docs)]
 
 mod worker;
@@ -30,3 +30,56 @@ pub mod inbox;
 pub mod outbox;
 #[cfg(feature = "saga")]
 pub mod saga;
+
+/// The SQL that creates the tables of every module the features turn on, in
+/// the order outbox, inbox, deadline, saga, events, and in each module oldest
+/// first. It is the concatenation of their `MIGRATIONS`.
+///
+/// Apply each entry once, in this order. A later release adds new entries to
+/// the end of a module's `MIGRATIONS`, which can put them before the entries
+/// of the modules that follow it here. Record an applied entry by its text,
+/// or by its module and its place in that module, not by its place in this
+/// list.
+pub fn migrations() -> Vec<&'static str> {
+    let modules: &[&[&'static str]] = &[
+        #[cfg(feature = "outbox")]
+        outbox::MIGRATIONS,
+        #[cfg(feature = "inbox")]
+        inbox::MIGRATIONS,
+        #[cfg(feature = "deadline")]
+        deadline::MIGRATIONS,
+        #[cfg(feature = "saga")]
+        saga::MIGRATIONS,
+        #[cfg(feature = "events")]
+        events::MIGRATIONS,
+    ];
+    modules.concat()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_migrations_of_the_enabled_modules_come_in_the_order_they_apply() {
+        let in_order: &[&[&str]] = &[
+            #[cfg(feature = "outbox")]
+            crate::outbox::MIGRATIONS,
+            #[cfg(feature = "inbox")]
+            crate::inbox::MIGRATIONS,
+            #[cfg(feature = "deadline")]
+            crate::deadline::MIGRATIONS,
+            #[cfg(feature = "saga")]
+            crate::saga::MIGRATIONS,
+            #[cfg(feature = "events")]
+            crate::events::MIGRATIONS,
+        ];
+        let mut rest = crate::migrations();
+
+        for module in in_order {
+            let after = rest.split_off(module.len());
+            assert_eq!(&rest, module);
+            rest = after;
+        }
+
+        assert!(rest.is_empty());
+    }
+}

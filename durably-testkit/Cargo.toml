@@ -9,5 +9,5 @@ publish = false
 
 [dependencies]
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 testcontainers.workspace = true

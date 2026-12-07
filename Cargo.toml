@@ -10,11 +10,11 @@ repository = "https://github.com/chrysaor/durably"
 
 [workspace.dependencies]
 fail-parallel = "0.6.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = "1.0.229"
 serde_json = "1.0.157"
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "time", "tls-rustls-ring-native-roots", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
 testcontainers = { version = "0.28.0", default-features = false }
-time = { version = "0.3.55", default-features = false, features = ["formatting", "parsing", "std"] }
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+time = { version = "0.3.55", default-features = false }
+tokio = "1.54.1"
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4"] }

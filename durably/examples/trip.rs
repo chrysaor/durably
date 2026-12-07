@@ -163,11 +163,7 @@ async fn book(pool: &PgPool, trip: &str, price: i64) -> Result<Vec<String>, BoxE
 }
 
 async fn database() -> Postgres {
-    let mut migrations = Vec::new();
-    migrations.extend_from_slice(durably::outbox::MIGRATIONS);
-    migrations.extend_from_slice(durably::inbox::MIGRATIONS);
-    migrations.extend_from_slice(durably::deadline::MIGRATIONS);
-    migrations.extend_from_slice(durably::saga::MIGRATIONS);
+    let mut migrations = durably::migrations();
     migrations.push(TRIP_LOG);
     Postgres::start(&migrations).await
 }

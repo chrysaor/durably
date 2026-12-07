@@ -15,9 +15,11 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
 use uuid::Uuid;
 
-/// The SQL that creates the table of this crate, oldest first. Apply each
+/// The SQL that creates the table of this module, oldest first. Apply each
 /// once, in order, with the migration tool of the application, after the
-/// `MIGRATIONS` of `durably-outbox`, `durably-inbox` and `durably-deadline`.
+/// `MIGRATIONS` of [`outbox`](crate::outbox), [`inbox`](crate::inbox) and
+/// [`deadline`](crate::deadline), or take [`crate::migrations`], which puts
+/// them in that order.
 /// The table is created in the first schema of the connection's
 /// `search_path`.
 pub const MIGRATIONS: &[&str] = &[
@@ -37,7 +39,7 @@ pub mod failpoints {
     /// The instance is locked and the step is decided, and nothing of it is
     /// written yet.
     pub const BEFORE_STEP: &str = "saga-before-step";
-    /// [`Saga::perform`](crate::Saga::perform) ran every effect of the step.
+    /// [`Saga::perform`](super::Saga::perform) ran every effect of the step.
     pub const AFTER_EFFECTS: &str = "saga-after-effects";
     /// The commands of the step are in the outbox.
     pub const AFTER_COMMANDS: &str = "saga-after-commands";
@@ -45,7 +47,7 @@ pub mod failpoints {
     /// committed yet.
     pub const AFTER_STEP: &str = "saga-after-step";
 
-    /// Every fail point of this crate, in the order a step passes them.
+    /// Every fail point of this module, in the order a step passes them.
     pub const ALL: &[&str] = &[BEFORE_STEP, AFTER_EFFECTS, AFTER_COMMANDS, AFTER_STEP];
 }
 

@@ -6,9 +6,11 @@ use std::time::Duration;
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
-/// The SQL that creates the tables of this crate, oldest first. Apply each
-/// once, in order, with the migration tool of the application. The tables
-/// are created in the first schema of the connection's `search_path`.
+/// The SQL that creates the tables of this module, oldest first. Apply each
+/// once, in order, with the migration tool of the application, or take
+/// [`crate::migrations`] for the SQL of every module the features turn on.
+/// The tables are created in the first schema of the connection's
+/// `search_path`.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/inbox/0001_create_durably_inbox.sql"),
     include_str!("../migrations/inbox/0002_index_durably_inbox_received_at.sql"),

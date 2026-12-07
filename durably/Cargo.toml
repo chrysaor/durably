@@ -12,27 +12,59 @@ categories = ["database", "asynchronous"]
 
 [features]
 default = ["outbox", "inbox", "deadline", "saga", "events"]
-outbox = []
-inbox = []
-deadline = []
+outbox = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing", "dep:uuid", "sqlx/json"]
+inbox = ["dep:sqlx", "dep:uuid"]
+deadline = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing", "dep:uuid", "sqlx/json"]
 saga = ["outbox", "inbox", "deadline"]
-events = ["dep:time"]
-failpoints = ["dep:fail-parallel", "fail-parallel/failpoints"]
+events = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:time", "dep:uuid", "sqlx/json", "sqlx/time"]
+failpoints = ["outbox", "dep:fail-parallel", "fail-parallel/failpoints"]
 
 [dependencies]
 fail-parallel = { workspace = true, optional = true }
-serde.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["uuid"] }
 time = { workspace = true, optional = true }
-tokio.workspace = true
-tracing.workspace = true
-uuid.workspace = true
+tokio = { workspace = true, optional = true, features = ["macros", "time"] }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-durably = { path = ".", features = ["failpoints"] }
 durably-testkit = { path = "../durably-testkit" }
+serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[[test]]
+name = "outbox"
+required-features = ["outbox"]
+
+[[test]]
+name = "outbox_failpoints"
+required-features = ["outbox", "failpoints"]
+
+[[test]]
+name = "inbox"
+required-features = ["inbox"]
+
+[[test]]
+name = "deadline"
+required-features = ["deadline"]
+
+[[test]]
+name = "saga"
+required-features = ["saga"]
+
+[[test]]
+name = "saga_booking"
+required-features = ["saga"]
+
+[[test]]
+name = "saga_failpoints"
+required-features = ["saga", "failpoints"]
+
+[[test]]
+name = "events"
+required-features = ["events"]
 
 [[example]]
 name = "trip"

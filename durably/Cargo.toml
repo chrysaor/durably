@@ -1,0 +1,43 @@
+[package]
+name = "durably"
+description = "Outbox, inbox, deadlines and sagas on PostgreSQL, for services that run as several processes that can stop at any time."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["outbox", "saga", "postgres", "inbox", "deadline"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["outbox", "inbox", "deadline", "saga", "events"]
+outbox = []
+inbox = []
+deadline = []
+saga = ["outbox", "inbox", "deadline"]
+events = ["dep:time"]
+failpoints = ["dep:fail-parallel", "fail-parallel/failpoints"]
+
+[dependencies]
+fail-parallel = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+time = { workspace = true, optional = true }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+durably = { path = ".", features = ["failpoints"] }
+durably-testkit = { path = "../durably-testkit" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[[example]]
+name = "trip"
+test = true
+required-features = ["saga"]
+
+[package.metadata.docs.rs]
+all-features = true

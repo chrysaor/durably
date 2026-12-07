@@ -1,0 +1,192 @@
+# What the durably crates guarantee
+
+This page says what each durably crate guarantees, what it relies on to do so, and what your code must provide. Every guarantee names the test that shows it. What the crates do not guarantee is in [LIMITS.md](LIMITS.md).
+
+The paths of the tests are relative to `backend/libs`. [Versions](#versions) names what the tests run on, and [The fault tests](#the-fault-tests) the commands that run them.
+
+## At a glance
+
+| Crate | How often your code runs | Order | What a crash leaves |
+| --- | --- | --- | --- |
+| `durably-outbox` | `Transport::send` runs at least once for each message, and more than once after a crash or a lease that ended | The messages of one key in the order of the commits that published them. No order between keys | The message, until a send returned `Ok` and the delete committed |
+| `durably-inbox` | The handling that commits happens once for each consumer and message id, while the record is kept | None. It only drops repeats | The record, if your transaction committed |
+| `durably-deadline` | `DeadlineHandler::handle` runs at least once for each due deadline. Its writes on the connection it receives commit once | None that you can rely on | The deadline, until a handler succeeded and its transaction committed |
+| `durably-saga` | The writes of a step commit once for each message id. Its commands are sent at least once | The steps of one instance run one after the other, and its commands are sent in the order of the steps | The state of the last step that committed, with its commands and its deadline |
+| `durably-events` | An event is stored once for each event id | The events of one stream by version. `read_all` has one order that never changes | Every event of a transaction that committed |
+
+## What every crate relies on
+
+- **One PostgreSQL database and your transaction.** Every write that you start runs on the executor that you pass. A guarantee that says "commits together" holds only when you pass your transaction, and only for tables in that database.
+- **The default isolation level.** The tests run every transaction at `READ COMMITTED`. The calls that wait for another transaction and then answer by its outcome, `receive`, `deliver` and `append`, rely on reading what that transaction committed.
+- **The clock of the database.** Every due time, retry time, lease and age is written with `now()` and compared with `now()` in SQL. No crate reads the clock of the process, so workers whose clocks disagree still agree on what is due and which lease has ended. `now()` is the time the transaction began, so a deadline scheduled late in a long transaction counts from the beginning of that transaction.
+- **Row locks and `FOR UPDATE SKIP LOCKED`.** A worker takes a row in one statement, and two workers never take the same row at the same time.
+- **A lease and its token.** A worker that takes a row writes a random token and `now() + lease` into it. Another worker takes the row when `now()` is past that time, and writes its own token. A worker is not told that its lease ended. It learns it when it writes its result: the write names the token, and matches no row when the token changed.
+
+## What a lease assumes about clocks
+
+- The worker finishes within the lease. Nothing extends a lease while a send or a handler runs.
+- The clock of the database moves forward at an even rate. The lease is one database time compared with a later one, so the clock of a worker plays no part.
+- A lease protects the row and nothing else. What a worker did outside the database before it learned that its lease ended has happened: a message was sent, a service was called.
+
+`durably-deadline/tests/deadline.rs`: `a_deadline_is_due_by_the_database_clock` shows that a due time is the `now()` of the database plus the delay. No test moves the clock of the database, see [LIMITS.md](LIMITS.md#leases-and-clocks).
+
+## What your code must make idempotent
+
+| Your code | Why it can run more than once | What makes it safe |
+| --- | --- | --- |
+| `Transport::send` | A dispatcher that dies after the send and before the delete leaves the message, a dispatcher whose lease ended sends next to the one that took the message over, and a send that panicked is tried again | The receiver drops a repeat by `Message::id`, which is the same on every attempt, for example with `durably-inbox` |
+| `DeadlineHandler::handle` | It runs again after an error, after a panic, after a crash and after a lease that ended | Its writes on the connection it receives roll back with every run that does not complete. Make every call outside the database idempotent |
+| `Saga::perform` | The step runs again when its transaction rolled back, and a deadline that lost against a message runs its step and is rolled back | Write only through the connection it receives. A call outside the database from `perform` is not undone |
+| `Saga::start`, `Saga::handle`, `Saga::timeout` | They run on every attempt of a step | They decide and do nothing else: no read, no write, no call |
+| The message id you give `receive` and `deliver` | A repeat is found only by its id, and `deliver` keeps one record for each kind of saga, not for each instance | Use the id the sender stored with the message, such as the one `durably_outbox::publish` returned. A new id for each arrival makes every repeat a first message. One id given to two instances of a kind reaches only the first |
+| The id of a `NewEvent` | The cause of an event can arrive twice | Derive the id from the cause with `NewEvent::with_id`. The store keeps one event for each id |
+
+## durably-outbox
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| A message exists when the transaction that published it commits, and never when it rolls back | Your transaction | `durably-outbox/tests/outbox.rs`: `publishing_commits_and_rolls_back_with_the_callers_transaction` |
+| A message is sent at least once. A dispatcher that dies at any of the six fail points loses no message, and the message is sent at most twice | The delete runs only after `send` returned `Ok`, and the lease lets another dispatcher take the message | `durably-outbox/tests/failpoints.rs`: `a_message_whose_dispatcher_dies_at_any_point_of_a_send_is_never_lost_and_is_sent_at_most_twice`, `a_message_whose_dispatcher_dies_around_storing_a_retry_is_never_lost_and_is_sent_once`. `durably-outbox/tests/outbox.rs`: `a_message_whose_dispatcher_died_while_sending_it_is_sent_by_another_after_the_lease` |
+| The messages of one key are sent in the order of the commits that published them | `publish` takes `pg_advisory_xact_lock` on the key, and a dispatcher takes only the oldest message of a key | `durably-outbox/tests/outbox.rs`: `messages_of_one_key_from_concurrent_transactions_are_sent_in_commit_order` |
+| Dispatchers that race for the same messages send each one once, in order within a key | `FOR UPDATE SKIP LOCKED` and the lease | `durably-outbox/tests/outbox.rs`: `dispatchers_racing_for_the_same_messages_send_each_once_and_in_order_per_key` |
+| A message that fails is tried again after a delay that doubles up to a ceiling. It holds back the later messages of its key, and the other keys keep going | `available_at`, by the database clock | `durably-outbox/tests/outbox.rs`: `a_failing_message_is_retried_with_growing_delays_and_holds_back_the_rest_of_its_key`. `durably-core/src/lib.rs`: `the_delay_doubles_after_each_attempt_up_to_its_ceiling` |
+| A dispatcher that finishes after another took its message over changes nothing in the table and answers `Outcome::Fenced`. Both have sent the message | The lease token | `durably-outbox/tests/outbox.rs`: `a_dispatcher_that_finishes_after_its_lease_was_taken_over_is_rejected` |
+| A message carries the id that `publish` returned on every attempt, and the attempts are counted from 1 | `message_id` and `attempts` in the row | `durably-outbox/tests/outbox.rs`: `a_message_carries_the_id_it_was_published_with_on_every_attempt` |
+| A dispatcher leaves a message of a kind it does not know, and the later messages of its key, to a dispatcher that knows it | `Transport::kinds` | `durably-outbox/tests/outbox.rs`: `a_dispatcher_leaves_unknown_kinds_and_the_rest_of_their_key_to_a_newer_dispatcher` |
+| `waiting` counts the messages that are not sent and measures the age of the oldest since it was published. A retry does not make it younger | `published_at`, by the database clock | `durably-outbox/tests/outbox.rs`: `a_message_that_keeps_failing_waits_since_it_was_published_however_often_it_is_retried` |
+| `late` lists the messages published longer ago than an age that are not sent yet, the oldest at the head and no more than a limit, each with its attempts, its last error and the time since it was published | `published_at`, by the database clock | `durably-outbox/tests/outbox.rs`: `late_lists_the_messages_published_longer_ago_than_an_age_oldest_first_and_no_more_than_the_limit` |
+| `cancel` deletes a message that is not sent yet, in the caller's transaction, so it is never sent and the next message of its key goes. It returns `false` and changes nothing for a message that is gone and for one a dispatcher is sending | The lease in the row | `durably-outbox/tests/outbox.rs`: `a_cancelled_message_is_never_sent_and_the_rest_of_its_key_goes_on`, `a_message_that_a_dispatcher_is_sending_is_not_cancelled` |
+| `Dispatcher::run` sends what is published until its shutdown future completes | `durably_core::run_until` | `durably-outbox/tests/outbox.rs`: `a_running_dispatcher_sends_what_is_published_until_it_is_shut_down` |
+| A transport that panics inside `Dispatcher::run` does not end the dispatcher. The panic is counted in `Dispatcher::panics`, and the message is retried like one whose send failed: its lease is given back at once, the attempt counts, the delay grows and `last_error` says `panicked: ` with the message of the panic. The later messages of its key wait for it, and the other keys keep going | `Panics::caught` around `Transport::send`, and unwinding | `durably-outbox/tests/outbox.rs`: `a_transport_that_panics_is_retried_like_one_that_failed_and_the_dispatcher_goes_on` |
+| A panic anywhere else in a step of `Dispatcher::run` is counted too and does not end the dispatcher. The message the step had taken keeps its lease and waits for it to end | `durably_core::run_until` | `durably-outbox/tests/failpoints.rs`: `a_running_dispatcher_that_panics_outside_its_transport_goes_on_and_the_message_waits_for_its_lease` |
+
+## durably-inbox
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| The first `receive` of a message id by a consumer answers `Receipt::First`, a later one `Receipt::AlreadyProcessed`, and each consumer name keeps its own records | The primary key `(consumer, message_id)` | `durably-inbox/tests/inbox.rs`: `a_message_received_a_second_time_is_already_processed` |
+| The record rolls back with the handling of its message, so the message is handled again | Your transaction | `durably-inbox/tests/inbox.rs`: `a_receipt_rolls_back_with_the_handling_of_its_message` |
+| A repeat that arrives while the first is handled waits for it. It is `AlreadyProcessed` when the first commits and `First` when the first rolls back, so one handling commits | `INSERT ... ON CONFLICT DO NOTHING` waits for the transaction that holds the same key | `durably-inbox/tests/inbox.rs`: `a_repeat_that_arrives_while_the_first_is_handled_is_already_processed_once_it_commits`, `a_repeat_that_arrives_while_the_first_is_handled_takes_over_when_the_first_rolls_back` |
+| `forget` deletes what a consumer received before an age, oldest first, at most `limit` rows, and leaves the other consumers alone. Two calls at once do not wait for each other | `received_at`, by the database clock, and `FOR UPDATE SKIP LOCKED` | `durably-inbox/tests/inbox.rs`: `forget_deletes_what_the_consumer_received_before_the_age_and_keeps_the_rest`, `forget_deletes_the_oldest_first_and_no_more_than_the_limit`, `a_forget_does_not_wait_for_the_rows_another_forget_is_deleting` |
+| A message whose record was forgotten is `Receipt::First` when it arrives again | Nothing: this is the price of `forget` | `durably-inbox/tests/inbox.rs`: `a_forgotten_message_is_the_first_again` |
+
+## durably-deadline
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| `schedule` and `cancel` commit and roll back with your transaction | Your transaction | `durably-deadline/tests/deadline.rs`: `scheduling_and_cancelling_commit_and_roll_back_with_the_callers_transaction`, `a_cancelled_deadline_never_runs` |
+| A deadline is due by the clock of the database, and does not run before | `now()` in SQL | `durably-deadline/tests/deadline.rs`: `a_deadline_is_due_by_the_database_clock` |
+| Workers that race for the same due deadlines run each one once | `FOR UPDATE SKIP LOCKED` and the lease | `durably-deadline/tests/deadline.rs`: `workers_racing_for_the_same_due_deadlines_run_each_one_once` |
+| A deadline runs after every process restarted, and a deadline whose worker died while it ran is taken over when the lease ends | The row and its lease | `durably-deadline/tests/deadline.rs`: `a_deadline_runs_after_every_process_restarted`, `a_deadline_whose_worker_died_while_running_it_is_taken_over_after_the_lease` |
+| A worker that finishes after another took its deadline over is rolled back, with every write of its handler on the connection it received. It answers `Outcome::Fenced` | The handler and the delete of the deadline share one transaction, and the delete names the lease token | `durably-deadline/tests/deadline.rs`: `a_worker_that_finishes_after_its_lease_was_taken_over_is_rejected_and_rolled_back` |
+| A deadline cancelled while its handler runs leaves no effect of that handler | The same transaction and token | `durably-deadline/tests/deadline.rs`: `a_deadline_cancelled_while_its_handler_runs_leaves_no_effect` |
+| A handler that fails is tried again after a delay that doubles up to a ceiling. The attempts are counted in the row, across restarts. After `WorkerConfig::max_attempts` the deadline is marked failed, does not run again by itself, and `failed` lists it with its last error | `attempts`, `due_at` and `failed_at` in the row | `durably-deadline/tests/deadline.rs`: `a_failing_deadline_is_retried_with_growing_delays_across_restarts_until_it_is_failed` |
+| A worker that dies during an attempt uses that attempt. A deadline whose last attempt died is marked failed without running again | The attempt is counted when the deadline is taken | `durably-deadline/tests/deadline.rs`: `a_deadline_whose_last_attempt_died_is_failed_without_running_again` |
+| A worker leaves a deadline of a kind it does not know to a worker that knows it | `DeadlineHandler::kinds` | `durably-deadline/tests/deadline.rs`: `a_worker_leaves_deadlines_of_unknown_kinds_to_a_newer_worker` |
+| A handler that returns `Leave` is rolled back, gets its attempt back, and the deadline is due again after `Backoff::first` | The `Leave` error | `durably-deadline/tests/deadline.rs`: `a_deadline_its_handler_leaves_waits_for_another_worker_without_using_an_attempt` |
+| A handler that panics inside `DeadlineWorker::run` does not end the worker. The panic is counted in `DeadlineWorker::panics`, the transaction of the handler is rolled back, and the deadline is retried like one whose handler failed: its lease is given back at once, the attempt counts toward `max_attempts`, the delay grows and `last_error` says `panicked: ` with the message of the panic. The worker runs the next deadline meanwhile | `Panics::caught` around `DeadlineHandler::handle`, and unwinding | `durably-deadline/tests/deadline.rs`: `a_handler_that_panics_is_retried_like_one_that_failed_and_the_worker_goes_on` |
+| `overdue` counts the failed deadlines and measures how long ago the oldest deadline that can still run was first due. A retry does not make it younger. A row written before `first_due_at` existed counts from `due_at` | `failed_at`, `first_due_at` and `due_at`, by the database clock | `durably-deadline/tests/deadline.rs`: `overdue_counts_the_failed_deadlines_and_measures_the_oldest_that_is_due`, `a_deadline_that_keeps_failing_is_overdue_since_it_was_first_due_however_often_it_is_retried`, `a_deadline_written_before_its_first_due_time_was_kept_is_overdue_since_its_due_time` |
+| `run_again` makes a failed deadline due at once with all its attempts, in the caller's transaction, and returns whether the deadline was failed. A deadline that did not fail or is gone is left as it is, so of two calls only the first changes it. `late` lists a failed deadline whatever its age | `failed_at`, `attempts` and `due_at` in the row | `durably-deadline/tests/deadline.rs`: `a_failed_deadline_that_is_run_again_is_due_at_once_with_all_its_attempts` |
+| `late` lists the deadlines first due longer ago than an age, the one due first at the head and no more than a limit, each with its attempts, its last error, the time since it was first due and whether it is failed | The same columns | `durably-deadline/tests/deadline.rs`: `late_lists_the_deadlines_first_due_longer_ago_than_an_age_oldest_first_and_no_more_than_the_limit` |
+
+## durably-saga
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| A step stores its state, its effects, its commands, its deadline and the record of its message in one transaction | Your transaction, which `deliver` writes everything on | `durably-saga/tests/saga.rs`: `a_message_that_starts_a_saga_stores_its_state_effect_command_and_deadline_together` |
+| A worker that dies before the commit leaves nothing, at any of the four fail points of a step, and the next delivery of the message applies the step once | The same transaction | `durably-saga/tests/failpoints.rs`: `a_step_whose_worker_dies_at_any_point_leaves_nothing_and_the_redelivery_applies_it_once`. `durably-saga/tests/saga.rs`: `a_worker_that_dies_before_its_commit_leaves_nothing_and_the_redelivery_applies_from_the_start` |
+| A deadline whose worker dies at any fail point of its step ends the saga once, at the next worker | The lease of `durably-deadline` | `durably-saga/tests/failpoints.rs`: `a_deadline_whose_worker_dies_at_any_point_of_its_step_ends_the_saga_once_at_the_next_worker` |
+| Two messages for one instance at two workers at once apply one after the other, and two messages that both start an instance start it once | `SELECT ... FOR UPDATE` on the row of the instance, and its primary key | `durably-saga/tests/saga.rs`: `two_messages_for_one_saga_at_two_workers_at_once_apply_one_after_the_other`, `two_messages_that_start_one_saga_at_once_start_it_once` |
+| A message id that a saga of this kind received before answers `Delivery::Duplicate` and changes nothing: delivered twice, while the first is handled, after a restart, and for another instance of the same kind. Another kind of saga keeps its own records | `durably-inbox`, with one consumer name for each `Saga::KIND` | `durably-saga/tests/saga.rs`: `a_message_delivered_twice_is_applied_once`, `a_repeat_that_arrives_while_the_first_is_handled_is_a_duplicate_once_the_first_commits`, `a_message_redelivered_after_its_step_committed_is_a_duplicate_after_a_restart`, `one_message_for_two_kinds_of_saga_is_applied_by_each_once`, `a_message_id_is_one_message_for_every_instance_of_a_kind` |
+| An instance has at most one deadline. A step that sets another cancels the one before, and the end cancels the last | The step cancels and schedules in its transaction | `durably-saga/tests/saga.rs`: `a_step_that_sets_another_deadline_cancels_the_one_before_and_the_end_cancels_the_last` |
+| A deadline reaches its instance after every process restarted | The row in `durably_deadline` | `durably-saga/tests/saga.rs`: `a_deadline_reaches_its_saga_after_every_process_restarted` |
+| When a deadline and a message meet, one takes its step first and the other sees the result. A deadline that fires while a message ends the instance is fenced and changes nothing, and one that reaches an ended instance runs no `timeout` and no effect | The row lock of the instance, its `ended_at`, and the lease token of the deadline | `durably-saga/tests/saga.rs`: `a_message_that_arrives_while_the_deadline_runs_finds_the_saga_ended_by_it`, `a_deadline_that_fires_while_a_message_ends_the_saga_is_fenced_and_changes_nothing`, `a_deadline_that_reaches_an_instance_after_it_ended_performs_nothing` |
+| A message for an instance that never started, or that has ended, is recorded and dropped, also one that would start it | The row of the ended instance is kept | `durably-saga/tests/saga.rs`: `a_message_for_a_saga_that_never_started_is_dropped`, `a_message_for_an_ended_saga_is_dropped_even_one_that_would_start_it` |
+| An instance in a state this version cannot read is left untouched, and its deadline keeps its attempts. A worker leaves the instances and deadlines of a saga it does not know | `Error::UnknownState`, `Leave`, and the kind of the deadline | `durably-saga/tests/saga.rs`: `an_old_worker_leaves_a_saga_in_a_state_it_cannot_read_to_a_newer_worker`, `an_old_worker_leaves_sagas_and_deadlines_of_a_kind_it_does_not_know` |
+| `forget_ended` deletes the instances that ended before an age with the records of their messages, and keeps an instance that still runs however old it is | `ended_at`, by the database clock | `durably-saga/tests/saga.rs`: `forget_ended_deletes_the_instances_that_ended_before_the_age_with_their_messages`, `forget_ended_keeps_an_instance_that_still_runs_however_old_it_is`, `a_message_for_a_forgotten_instance_that_cannot_start_one_changes_nothing` |
+| A saga with two steps compensates the first when the second is refused or does not answer in time | Everything above | `durably-saga/examples/trip.rs`: `a_charged_card_books_the_trip_and_a_declined_card_releases_the_seat`. `durably-saga/tests/booking.rs`: `an_order_whose_payment_is_declined_releases_its_stock_and_is_cancelled`, `an_order_whose_payment_never_answers_releases_its_stock_at_the_deadline` |
+
+## durably-events
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| An append commits and rolls back with your transaction | Your transaction | `durably-events/tests/events.rs`: `an_append_rolls_back_with_the_transaction_of_the_caller` |
+| An append at a version the stream is not at is a conflict and writes nothing, and the transaction stays usable | The version is checked before the insert, so no statement fails | `durably-events/tests/events.rs`: `an_append_at_a_version_the_stream_is_not_at_is_a_conflict_and_writes_nothing`, `a_conflict_leaves_the_transaction_of_the_caller_usable` |
+| Of two appends at the same version at the same time one commits. The other waits, gets a conflict when the first commits, and is written when the first rolls back | The unique constraint on the stream and the version | `durably-events/tests/events.rs`: `of_two_appends_at_the_same_version_at_the_same_time_one_commits`, `an_append_that_waited_for_one_that_rolled_back_is_written` |
+| The same events appended again are a repeat and are stored once. An event id that another append used is refused | The unique constraint on the event id | `durably-events/tests/events.rs`: `the_same_events_appended_again_are_a_repeat_and_are_stored_once`, `an_event_id_that_another_append_used_is_refused` |
+| `read_stream` returns the events of a stream in the order they were appended | The version, from 1 without a gap | `durably-events/tests/events.rs`: `events_are_read_back_in_the_order_they_were_appended`, `an_append_without_an_expectation_goes_after_whatever_is_there` |
+| A reader that follows `read_all` in pages sees each committed event once and each stream in order. It does not pass a transaction that is still open | `pg_snapshot_xmin(pg_current_snapshot())` and the transaction number stored with each event | `durably-events/tests/events.rs`: `reading_everything_in_pages_sees_each_event_once_and_each_stream_in_order`, `reading_everything_does_not_pass_a_transaction_that_is_still_open`, `the_events_of_a_transaction_are_read_together_in_the_order_the_transactions_began`, `an_append_from_a_transaction_older_than_the_last_event_of_the_stream_goes_after_it` |
+| `load` folds a state from the events of its stream and answers the version to append at | `read_stream` | `durably-events/tests/events.rs`: `a_state_is_folded_from_the_events_of_its_stream` |
+| An event keeps its id, its metadata and the time of the database | The row | `durably-events/tests/events.rs`: `an_event_keeps_its_id_its_metadata_and_the_time_of_the_database` |
+
+## durably-core
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| The delay of `Backoff` doubles after each attempt up to its ceiling | Nothing | `durably-core/src/lib.rs`: `the_delay_doubles_after_each_attempt_up_to_its_ceiling` |
+| `run_until` calls the step again without a pause while there is work, and returns when the shutdown future completes | `tokio` | `durably-core/src/lib.rs`: `the_loop_works_without_pause_while_there_is_work_and_stops_on_shutdown` |
+| A step that has started finishes when the shutdown comes in its middle | The loop looks at the shutdown only between two steps | `durably-core/src/lib.rs`: `a_step_that_has_started_finishes_when_the_shutdown_comes_in_its_middle` |
+| A step of `run_until` that panics, while it is made or while it runs, is counted, and the loop calls the step again after the poll interval | `Panics::caught`, and unwinding | `durably-core/src/lib.rs`: `a_step_that_panics_is_counted_and_called_again_after_the_poll_interval` |
+| `Panics::caught` returns a panic as the error `Panicked` with the message of the panic, and every clone of a `Panics` reads the same count | `std::panic::catch_unwind` around each poll of the future | `durably-core/src/lib.rs`: `a_caught_panic_is_an_error_with_its_message_and_every_clone_counts_it` |
+
+## How long rows are kept
+
+| Table | A row goes when | Until then |
+| --- | --- | --- |
+| `durably_outbox` | A send returned `Ok`. The dispatcher deletes it | It stays, however often it failed |
+| `durably_deadline` | Its handler completed, or you called `cancel` | It stays. A failed deadline stays until you `cancel` it |
+| `durably_inbox` | You call `forget` with an age | It stays. Nothing deletes a record on its own |
+| `durably_saga` | You call `forget_ended` with an age, and the instance has ended | It stays. An instance that has not ended is never deleted |
+| `durably_event` | Never | An event is never changed and never deleted by the crate |
+
+The age you give `forget` and `forget_ended` must be longer than the time in which a message can still be repeated, and for a saga longer than its longest run plus that time. JayPay keeps ended sagas and inbox records 30 days, see [decision 0022](../../../docs/decisions/0022-ended-sagas-and-handled-messages-are-kept-30-days.md).
+
+## Where what did not get through is seen
+
+No crate drops work without a trace, and no crate has a metric of its own. Each leaves a row and gives you a call to read it, which you serve as a metric. The panics a worker outlived are the one number that is kept in the process and not in a row.
+
+| What stopped | What is left | How you read it |
+| --- | --- | --- |
+| A message that is not sent | Its row in `durably_outbox`, with `attempts` and `last_error` | `durably_outbox::waiting`: the count and the age of the oldest. `durably_outbox::late` lists them. A `WARN` for each failed send |
+| A deadline that used its attempts | Its row in `durably_deadline`, with `failed_at` and `last_error` | `durably_deadline::failed` lists them, `overdue` counts them. An `ERROR` when it fails for good |
+| A deadline that is late, because no worker ran it or because it keeps failing | Its row, with `first_due_at` in the past, `attempts` and `last_error` | `durably_deadline::overdue`: how long ago the oldest that can still run was first due. `durably_deadline::late` lists them |
+| An instance that waits and has no deadline, or whose deadline failed | Its row in `durably_saga`, with `ended_at` empty | The query in the [README of durably-saga](../durably-saga/README.md#the-table) |
+| An instance in a state this version cannot read | Its row, untouched | `deliver` returns `Error::UnknownState` to your consumer |
+| A worker step that failed, such as a query against a database that is down | Nothing changed | A `WARN` from `run_until`, and the step runs again after the poll interval |
+| A transport, a handler or a step that panicked inside `run` | The row, with `attempts` and, for a transport or a handler, `last_error` that begins with `panicked: ` | `Dispatcher::panics` and `DeadlineWorker::panics`: the count since the process started. An `ERROR` for each panic |
+
+JayPay serves these as `jaypay_outbox_messages`, `jaypay_outbox_oldest_message_age_seconds`, `jaypay_deadlines_failed`, `jaypay_deadline_oldest_overdue_seconds` and `jaypay_worker_panics_total`, with the alerts in [docs/message-guarantees.md](../../../docs/message-guarantees.md#when-a-guaranteed-message-does-not-get-through), and the two lists as `GET /money/late-work` of money-service, which the Reviews page of the admin console shows. money-service sets `WorkerConfig::max_attempts` to 10, lists the top-up of a failed deadline for review, and lets an operator run a failed deadline again with `run_again` and cancel a call with `cancel` of `durably-outbox`, each with a recorded reason, see [decision 0061](../../../docs/decisions/0061-a-deadline-of-a-top-up-fails-after-ten-attempts-and-a-person-acts-on-late-work.md).
+
+## The fault tests
+
+The tests that name where a process dies are the evidence for "at least once" and "one transaction". With the feature `failpoints` a dispatcher or a step stops at a named place, the test lets another process go on, and checks what is left. The names of the fail points are in the README of [durably-outbox](../durably-outbox/README.md#fail-points) and [durably-saga](../durably-saga/README.md#fail-points).
+
+| Test file | What dies | What it checks |
+| --- | --- | --- |
+| `durably-outbox/tests/failpoints.rs` | A dispatcher, before it takes a message, before and after the send, after the delete, and before and after it stores a retry | The message is never lost, and it is sent at most twice |
+| `durably-saga/tests/failpoints.rs` | The worker of a step that a message or a deadline started, before the step, after its effects, after its commands and after the step, each before the commit | The step left nothing, and the next delivery applies it once |
+| `backend/services/money-service/tests/failpoints.rs` | A process of money-service, at the fail points of both crates and at its own, while it charges, rolls back, runs the deadline or takes the request | The wallet is credited once, the bank gets each request id at most twice, and the saga ends or the top-up waits for a review |
+| `backend/services/money-service/tests/network_faults.rs` | The network between money-service and the bank: a lost answer, an answer after the deadline, a reset connection | The bank moves the charge once, the refund and the credit happen at most once, and the ledger reconciles |
+
+Docker must be running, because each test starts PostgreSQL with Testcontainers. From `backend/`:
+
+```
+cargo test --locked -p durably-outbox --test failpoints
+cargo test --locked -p durably-saga --test failpoints
+cargo test --locked -p money-service --test failpoints --test network_faults
+```
+
+`make verify STEPS=backend` at the root of the repository runs them with every other test of the workspace.
+
+## Versions
+
+| What | Version | Where it is set |
+| --- | --- | --- |
+| Rust, the minimum | 1.100 | `rust-version` in the `Cargo.toml` of each crate |
+| Rust, the tests | 1.100.0 | `backend/rust-toolchain.toml`. The tests run on the minimum version and on no other |
+| sqlx | 0.9.1, with the `postgres` and `runtime-tokio` features | `backend/Cargo.toml` and `backend/Cargo.lock` |
+| tokio | 1.54.1 | `backend/Cargo.lock` |
+| PostgreSQL | 18.7, the image `postgres:18.7-alpine3.24` | `durably-testkit/src/lib.rs` |
+| fail-parallel, only with the feature `failpoints` | 0.6.0 | `backend/Cargo.lock` |
+
+The tests run on no other version of PostgreSQL. `durably-events` calls `pg_current_xact_id` and `pg_current_snapshot`, which PostgreSQL has from version 13.

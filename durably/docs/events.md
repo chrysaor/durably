@@ -1,4 +1,4 @@
-# durably-events
+# Events
 
 An append-only event store in PostgreSQL. You append events to a stream in your own transaction, at the version you expect the stream to be at, and you read every event of every stream in one order that never skips one.
 
@@ -12,7 +12,7 @@ It is a store and nothing more. It has no command bus, no handler registry and n
 - The store keeps one event for each event id. The same events appended to their stream again answer `Appended::Repeated` and are stored once.
 - `read_stream` returns the events of a stream in the order of their versions, 1, 2, 3 and so on without a gap.
 - `read_all` returns the events of every stream in one order that never changes. A reader that stores the position of the last event it handled and reads on from it sees every committed event once. The events of one stream come in the order of their versions.
-- An event is never changed and never deleted by this crate.
+- durably never changes and never deletes an event.
 
 ## What it does not guarantee
 
@@ -24,10 +24,10 @@ It is a store and nothing more. It has no command bus, no handler registry and n
 
 ## Use it
 
-Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. The table `durably_event` is created in the first schema of the connection's `search_path`. It needs PostgreSQL 13 or newer.
+Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. [`crate::migrations`] holds the `MIGRATIONS` of every module that the features turn on, in the order they apply. The table `durably_event` is created in the first schema of the connection's `search_path`. It needs PostgreSQL 13 or newer.
 
 ```rust,no_run
-use durably_events::{AppendError, Expected, NewEvent, Stream, append, load};
+use durably::events::{AppendError, Expected, NewEvent, Stream, append, load};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -64,7 +64,7 @@ async fn borrow(pool: &PgPool, book: &str, reader: &str) -> Result<bool, AppendE
 To follow every event, keep the position of the last one you handled:
 
 ```rust,no_run
-use durably_events::{Position, read_all};
+use durably::events::{Position, read_all};
 use sqlx::PgPool;
 
 async fn follow(pool: &PgPool, mut after: Position) -> Result<Position, sqlx::Error> {
@@ -93,7 +93,3 @@ async fn follow(pool: &PgPool, mut after: Position) -> Result<Position, sqlx::Er
 | `recorded_at` | When the transaction that appended the event began, by the database clock. |
 
 A logical copy of the table into another server, such as a dump and restore, keeps the values of `transaction_id` while the new server counts its transactions from the start. Before you append there, make sure its transaction counter is above the highest `transaction_id` of the table, or the new events come before the old ones in `read_all`.
-
-## License
-
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. A contribution you submit for inclusion in this crate is licensed under both, without additional terms.

@@ -1,8 +1,8 @@
-# durably-saga
+# Sagas
 
 Sagas stored in PostgreSQL, for services that run as several processes that can stop at any time. You write a saga as a state machine: an enum for its state, and functions from a state and a message to the next state and what to do. Each step runs in one transaction of yours, together with the outbox messages it sends, the deadline it sets or cancels, and the inbox record of the message.
 
-It builds on `durably-outbox`, `durably-inbox` and `durably-deadline`, and has no server and no broker of its own.
+It builds on the `outbox`, `inbox` and `deadline` modules, which the `saga` feature turns on, and has no server and no broker of its own.
 
 ## How it works
 
@@ -30,20 +30,20 @@ It builds on `durably-outbox`, `durably-inbox` and `durably-deadline`, and has n
 
 ## What it does not guarantee
 
-- Commands are sent at least once. Make their receivers idempotent, for example with `durably-inbox`.
+- Commands are sent at least once. Make their receivers idempotent, for example with the `inbox` module.
 - A message whose instance is in an unknown state is not parked. The caller must not acknowledge it, and the message waits in its broker for a newer worker.
 - Nothing deletes an ended instance or an inbox record on its own. `forget_ended` deletes the instances of a saga that ended before an age you choose and the inbox records older than it. Choose an age longer than the longest time an instance runs plus the time in which a message can still be repeated, because a message that starts an instance starts it again once both are gone.
 - `deliver` takes row locks. If your transaction locks rows before it calls `deliver`, and another step of the same instance locks the same rows, the two transactions can deadlock, as with any two row locks. PostgreSQL then aborts one of them.
 
 ## Use it
 
-Apply the `MIGRATIONS` of `durably-outbox`, `durably-inbox`, `durably-deadline` and this crate once, in that order, with your migration tool.
+Apply [`crate::migrations`] with your migration tool. It holds the `MIGRATIONS` of the `outbox`, `inbox` and `deadline` modules and of this module, in the order they apply.
 
 ```rust,no_run
 use std::time::Duration;
 
-use durably_deadline::{DeadlineWorker, WorkerConfig};
-use durably_saga::{BoxError, Saga, Step, Timeouts, deliver};
+use durably::deadline::{DeadlineWorker, WorkerConfig};
+use durably::saga::{BoxError, Saga, Step, Timeouts, deliver};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -143,17 +143,17 @@ async fn run_deadlines(pool: PgPool) {
 }
 ```
 
-[`examples/trip.rs`](examples/trip.rs) is a saga with two steps and a compensation that runs: `cargo run --locked -p durably-saga --example trip` from `backend/`, with Docker running. `cargo test` runs it as a test.
+[`examples/trip.rs`](https://github.com/chrysaor/durably/blob/main/durably/examples/trip.rs) is a saga with two steps and a compensation that runs. From a checkout of the repository, with Docker running, `cargo run --example trip` runs it, and `cargo test` runs it as a test.
 
 Messages reach `deliver` from wherever they arrive:
 
-- From a broker, such as a Kafka consumer: deliver each message in its own transaction, with the id that the sender stored with it, such as the id that `durably_outbox::publish` returned, and acknowledge it after the commit. On an error, roll back and do not acknowledge it.
+- From a broker, such as a Kafka consumer: deliver each message in its own transaction, with the id that the sender stored with it, such as the id that `durably::outbox::publish` returned, and acknowledge it after the commit. On an error, roll back and do not acknowledge it.
 - From the same service: call `deliver` in the transaction that produces the message, such as the one that stores a request, so the request and the start of its saga commit together.
 - From deadlines: run a `DeadlineWorker` with `Timeouts` in each process.
 
 ## Fail points
 
-With the feature `failpoints` a step stops where a test tells it to, so the test names the place where the process dies. The feature brings the `fail-parallel` crate and is off by default: without it the crate holds no fail point and does not depend on `fail-parallel`. Return a registry from `Saga::failpoints` and set a name of `durably_saga::failpoints` to `panic` in it. A step runs in the caller's transaction, so each of them is before the commit. `tests/failpoints.rs` stops a step that a message and a deadline started at each of them and checks that it left nothing and that the next delivery applies it once.
+With the feature `failpoints` a step stops where a test tells it to, so the test names the place where the process dies. The feature brings the `fail-parallel` crate and is off by default: without it durably holds no fail point and does not depend on `fail-parallel`. Return a registry from `Saga::failpoints` and set a name of `durably::saga::failpoints` to `panic` in it. A step runs in the caller's transaction, so each of them is before the commit. `tests/saga_failpoints.rs` stops a step that a message and a deadline started at each of them and checks that it left nothing and that the next delivery applies it once.
 
 | Name | Where the step is |
 | --- | --- |
@@ -182,7 +182,3 @@ LEFT JOIN durably_deadline d ON d.id = s.deadline_id
 WHERE s.ended_at IS NULL AND (s.deadline_id IS NULL OR d.failed_at IS NOT NULL)
 ORDER BY s.updated_at;
 ```
-
-## License
-
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. A contribution you submit for inclusion in this crate is licensed under both, without additional terms.

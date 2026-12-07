@@ -1,4 +1,4 @@
-# durably-inbox
+# Inbox
 
 Drops messages that a consumer already handled. You call `receive` in the transaction that handles a message, so the record of the message and your changes commit or roll back together.
 
@@ -16,10 +16,10 @@ Drops messages that a consumer already handled. You call `receive` in the transa
 
 ## Use it
 
-Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. The table `durably_inbox` is created in the first schema of the connection's `search_path`.
+Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. [`crate::migrations`] holds the `MIGRATIONS` of every module that the features turn on, in the order they apply. The table `durably_inbox` is created in the first schema of the connection's `search_path`.
 
 ```rust,no_run
-use durably_inbox::{Receipt, receive};
+use durably::inbox::{Receipt, receive};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -44,7 +44,3 @@ async fn on_wallet_charged(pool: &PgPool, message_id: Uuid, amount: i64) -> Resu
 | `consumer` | The consumer name that `receive` received. |
 | `message_id` | The message id that `receive` received. |
 | `received_at` | When the record was written, by the database clock. |
-
-## License
-
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. A contribution you submit for inclusion in this crate is licensed under both, without additional terms.

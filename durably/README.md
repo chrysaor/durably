@@ -1,28 +1,120 @@
 # durably
 
-Outbox, inbox, deadlines and sagas on PostgreSQL, for services that run as several processes that can stop at any time. Each crate runs on `sqlx` and `tokio`, with no server of its own and no message broker.
+durably is a Rust library for the transactional outbox, the inbox, deadlines, sagas and an event store, on PostgreSQL. It is for services that run as several processes that can stop at any time. Every write that you start runs in your own transaction, so it commits or rolls back with your data. Workers in any number of processes take rows with `FOR UPDATE SKIP LOCKED` and a lease, and the database clock decides every time. It runs on `sqlx` and `tokio`, with no server of its own and no message broker.
 
-| Crate | What it does |
-| --- | --- |
-| [`durably-outbox`](../durably-outbox) | Stores messages in your transaction and sends them at least once, in commit order per key, through a `Transport` you write. |
-| [`durably-inbox`](../durably-inbox) | Drops repeated messages, in the transaction that handles them. |
-| [`durably-deadline`](../durably-deadline) | Stores deadlines in your transaction and runs each due one through a handler you write, with retries. |
-| [`durably-saga`](../durably-saga) | Runs state machines whose steps each commit in one transaction of yours, with their outbox messages, their deadline and the inbox record of the message. It builds on the three above. |
-| [`durably-events`](../durably-events) | Appends events to streams in your transaction, at the version you expect, and reads every event in one order that never skips one. |
-| `durably` | Re-exports the five crates above, each under a feature. |
-| [`durably-core`](../durably-core) | The retry delay and the worker loop that the outbox and the deadlines share. |
+## What it guarantees and what it does not
 
-## Guarantees and limits
+| Part | Guarantees | Does not guarantee |
+| --- | --- | --- |
+| `outbox` | A message exists when your transaction commits and never when it rolls back. `Transport::send` runs at least once for each message. The messages of one key are sent in the order of the commits that published them | Exactly once: a message can be sent again after a crash or after a lease ended. Order between keys. A limit on attempts: a message that never succeeds holds back its key until you `cancel` it. A dead letter table |
+| `inbox` | The handling that commits happens once for each consumer and message id, while the record is kept | Any order. Records stay until you call `forget`, and a message is new again after that |
+| `deadline` | A deadline is due by the database clock and never runs before. `DeadlineHandler::handle` runs at least once for each due deadline, and its writes on the connection it receives commit once | That a call outside the database runs once. An upper bound on how late a deadline runs. An order between deadlines. Retries for good: after `WorkerConfig::max_attempts` a deadline is marked failed and waits for you |
+| `saga` | A step stores its state, its effects, its commands, its deadline and the inbox record of its message in one transaction. The steps of one instance run one after the other. A message id is applied once for each kind of saga | That a command is sent once: commands are sent at least once. A message for an instance in a state this version cannot read is not parked. Ended instances stay until you call `forget_ended` |
+| `events` | An append commits with your transaction, at the version you expect. One event is stored for each event id. A reader that follows `read_all` sees each committed event once, in one order that never changes | `read_all` follows the order in which transactions began, not the order of their commits. A transaction that stays open holds every reader back. No snapshots and no subscriptions |
 
-- [GUARANTEES.md](GUARANTEES.md) says what each crate guarantees, what it relies on, what your code must make idempotent, what a lease assumes about clocks and how long rows are kept. Every guarantee names the test that shows it, and the page names the fault tests and the commands that run them.
-- [LIMITS.md](LIMITS.md) says what the crates do not guarantee: a message that never succeeds holds back its key, there is no dead letter, everything is in one database, and the throughput is not measured yet.
+Every part relies on one PostgreSQL database and on the transaction you pass. A lease is not extended, so a send or a handler must finish within it. The throughput is not measured.
+
+[GUARANTEES.md](https://github.com/chrysaor/durably/blob/main/durably/GUARANTEES.md) says what each part guarantees and names the test that shows each guarantee. [LIMITS.md](https://github.com/chrysaor/durably/blob/main/durably/LIMITS.md) says where it stops.
+
+## Install
+
+```toml
+[dependencies]
+durably = "0.1"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Every part is on by default. To take only some of them:
+
+```toml
+durably = { version = "0.1", default-features = false, features = ["outbox", "inbox"] }
+```
 
 ## Example
 
-[`durably-saga/examples/trip.rs`](../durably-saga/examples/trip.rs) is a saga with two steps and a compensation. It reserves a seat and charges a card, and releases the seat when the card is declined or does not answer in time. A `Transport` plays the airline and the bank and delivers their answers to the saga. Docker must be running, because the example starts PostgreSQL with Testcontainers. From `backend/`:
+Publish a message in the transaction that changes your data, and run a dispatcher that hands each message to your `Transport`, such as a Kafka producer.
+
+```rust
+use std::future::Future;
+
+use durably::outbox::{self, BoxError, Dispatcher, DispatcherConfig, Message, Transport};
+use sqlx::PgPool;
+
+struct Stdout;
+
+impl Transport for Stdout {
+    fn kinds(&self) -> Vec<String> {
+        vec!["wallet-charged".to_owned()]
+    }
+
+    async fn send(&self, message: &Message) -> Result<(), BoxError> {
+        println!("{} {} {} {}", message.id, message.key, message.kind, message.payload);
+        Ok(())
+    }
+}
+
+async fn charge(pool: &PgPool, wallet: &str, amount: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE wallet SET balance = balance + $2 WHERE id = $1")
+        .bind(wallet)
+        .bind(amount)
+        .execute(&mut *tx)
+        .await?;
+    outbox::publish(&mut *tx, wallet, "wallet-charged", &amount).await?;
+    tx.commit().await
+}
+
+async fn run_dispatcher(pool: PgPool, shutdown: impl Future<Output = ()>) {
+    let dispatcher = Dispatcher::new(pool, Stdout, DispatcherConfig::default());
+    dispatcher.run(shutdown).await;
+}
+```
+
+The message is sent at least once, so the receiver must drop a repeat by `Message::id`, for example with the `inbox` module.
+
+## Migrations
+
+durably does not create its tables by itself. `durably::migrations()` returns the SQL of every part that the features turn on, in the order it applies: outbox, inbox, deadline, saga, events. Each part also has its own list, such as `durably::outbox::MIGRATIONS`.
+
+Apply each entry once, in order, with your migration tool. A later release adds new entries to the end of a part's list, so record an applied entry by its text, or by its part and its place in that part, not by its place in the whole list. On a new database, without a migration tool:
+
+```rust
+async fn create_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    for sql in durably::migrations() {
+        sqlx::raw_sql(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+```
+
+The table names are fixed: `durably_outbox`, `durably_inbox`, `durably_deadline`, `durably_saga` and `durably_event`. To put them in another schema, set the `search_path` of the connections that migrate and use them.
+
+## Features
+
+| Feature | Module | What it does |
+| --- | --- | --- |
+| `outbox` | `durably::outbox` | Stores messages in your transaction and sends them at least once, in commit order per key, through a `Transport` you write |
+| `inbox` | `durably::inbox` | Drops repeated messages, in the transaction that handles them |
+| `deadline` | `durably::deadline` | Stores deadlines in your transaction and runs each due one through a handler you write, with retries |
+| `saga` | `durably::saga` | Runs state machines whose steps each commit in one transaction with their effects, commands, deadline and inbox record. Turns on `outbox`, `inbox` and `deadline` |
+| `events` | `durably::events` | Appends events to streams in your transaction, at the version you expect, and reads every event in one order that never skips one |
+| `failpoints` | | Stops a dispatcher or a saga step at a named place, for fault tests. Off by default. Brings the `fail-parallel` crate |
+
+The default features are `outbox`, `inbox`, `deadline`, `saga` and `events`.
+
+## Requirements
+
+- Rust 1.100 or newer.
+- PostgreSQL. The tests run on PostgreSQL 18.7 and on no other version. The `events` module needs PostgreSQL 13 or newer.
+- A `tokio` runtime and an `sqlx` `PgPool`.
+
+## Run the example
+
+[`examples/trip.rs`](https://github.com/chrysaor/durably/blob/main/durably/examples/trip.rs) is a saga with two steps and a compensation. It reserves a seat and charges a card, and releases the seat when the card is declined or does not answer in time. Docker must be running, because the example starts PostgreSQL with Testcontainers. From a checkout of the repository:
 
 ```
-cargo run --locked -p durably-saga --example trip
+cargo run --example trip
 ```
 
 It prints the states each trip went through:
@@ -32,39 +124,6 @@ lisbon for 300: reserving-seat, charging-card, booked
 tokyo for 2000: reserving-seat, charging-card, releasing-seat, cancelled
 ```
 
-`cargo test`, and so `make verify`, runs the same two trips as a test of the example.
-
-## Versions
-
-The minimum Rust version is 1.100. The tests run on Rust 1.100.0, sqlx 0.9.1 with tokio 1.54.1, and PostgreSQL 18.7, and on no other version, see [GUARANTEES.md](GUARANTEES.md#versions).
-
-## Features
-
-`durably` re-exports `durably-outbox`, `durably-inbox`, `durably-deadline`, `durably-saga` and `durably-events`, each under a feature of the same name. Every feature is on by default.
-
-```toml
-[dependencies]
-durably = { version = "0.1", default-features = false, features = ["outbox", "inbox"] }
-```
-
-The `saga` feature turns on the other three, since a saga needs their tables and runs its deadlines with a `deadline::DeadlineWorker`.
-
-## Rules that every crate follows
-
-- Every write that you start runs on the executor that you pass, usually your transaction. It commits or rolls back with your own changes.
-- The database clock decides every time: due times, retry times, and leases. The clock of a worker never does.
-- A worker holds a row with a lease. When the lease ends, another worker can take the row over. A worker that finishes after its lease was taken over is rejected by the lease token.
-- A worker takes only the kinds it knows. During a rolling deployment, an old worker leaves a row of a new kind for a new worker.
-- Payloads are any `serde` value, stored as `jsonb`.
-
-## Tables and schemas
-
-Each crate exposes its SQL as `MIGRATIONS`, a list to apply once, in order, with your migration tool. Apply the saga's after the outbox, the inbox and the deadlines. The table names are fixed: `durably_outbox`, `durably_inbox`, `durably_deadline`, `durably_saga` and `durably_event`. To put them in another schema, set the `search_path` of the connections that migrate and use them. The crates take no table prefix and no schema name.
-
-## Run the tests
-
-The integration tests start PostgreSQL 18 with Testcontainers, so Docker must be running. `make test` at the root of the repository runs them with the rest of the backend, and `make verify STEPS=backend` adds `cargo fmt --check` and `cargo clippy` with every warning an error. The tests that stop a process at a named place are listed in [GUARANTEES.md](GUARANTEES.md#the-fault-tests) with the commands that run only them.
-
 ## License
 
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. A contribution you submit for inclusion in this crate is licensed under both, without additional terms.
+Licensed under either of the [Apache License, Version 2.0](https://github.com/chrysaor/durably/blob/main/LICENSE-APACHE) or the [MIT license](https://github.com/chrysaor/durably/blob/main/LICENSE-MIT), at your option. A contribution you submit for inclusion in durably is licensed under both, without additional terms.

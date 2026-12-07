@@ -1,4 +1,4 @@
-# durably-deadline
+# Deadlines
 
 Deadlines stored in PostgreSQL. You schedule and cancel a deadline in your own transaction. Workers in any number of processes run each due deadline through your handler.
 
@@ -24,18 +24,18 @@ Deadlines stored in PostgreSQL. You schedule and cancel a deadline in your own t
 - The lease is not extended while a handler runs. A handler must finish within `WorkerConfig::lease`.
 - A deadline runs at its due time or later. `DeadlineWorker::run` checks every `WorkerConfig::poll_interval` when nothing is due.
 - Deadlines run oldest due first, with no other order between them.
-- Failed deadlines stay in the table until you run them again with `run_again` or delete them with `cancel`. The crate never does either by itself.
+- Failed deadlines stay in the table until you run them again with `run_again` or delete them with `cancel`. durably never does either by itself.
 - A handler must not `cancel` the deadline it runs. The worker then finds the deadline gone, treats the run as cancelled by someone else, and rolls it back.
 
 ## Use it
 
-Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. The table `durably_deadline` is created in the first schema of the connection's `search_path`.
+Apply the SQL in `MIGRATIONS` once, in order, with your migration tool. [`crate::migrations`] holds the `MIGRATIONS` of every module that the features turn on, in the order they apply. The table `durably_deadline` is created in the first schema of the connection's `search_path`.
 
 ```rust,no_run
 use std::future::Future;
 use std::time::Duration;
 
-use durably_deadline::{BoxError, Deadline, DeadlineHandler, DeadlineWorker, WorkerConfig};
+use durably::deadline::{self, BoxError, Deadline, DeadlineHandler, DeadlineWorker, WorkerConfig};
 use sqlx::{PgConnection, PgPool};
 
 struct ExpireTopUp;
@@ -61,7 +61,7 @@ async fn start_top_up(pool: &PgPool, top_up: i64) -> Result<(), sqlx::Error> {
         .bind(top_up)
         .execute(&mut *tx)
         .await?;
-    durably_deadline::schedule(&mut *tx, "expire-top-up", &top_up, Duration::from_secs(60)).await?;
+    deadline::schedule(&mut *tx, "expire-top-up", &top_up, Duration::from_secs(60)).await?;
     tx.commit().await
 }
 
@@ -87,7 +87,3 @@ async fn run_worker(pool: PgPool, shutdown: impl Future<Output = ()>) {
 | `lease_token`, `lease_until` | The worker that holds the deadline, and until when. |
 | `last_error` | The error of the last failed attempt. |
 | `failed_at` | When the deadline used its last attempt. `NULL` while it can still run. |
-
-## License
-
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. A contribution you submit for inclusion in this crate is licensed under both, without additional terms.

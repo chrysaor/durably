@@ -1,30 +1,30 @@
-# The limits of the durably crates
+# The limits of durably
 
-This page says what the durably crates do not guarantee and where they stop. What they guarantee, with the test for each guarantee, is in [GUARANTEES.md](GUARANTEES.md).
+This page says what durably does not guarantee and where it stops. What they guarantee, with the test for each guarantee, is in [GUARANTEES.md](GUARANTEES.md).
 
 Each limit is read from the source or shown by a test. [What no test covers](#what-no-test-covers) lists the limits that only the source shows.
 
 ## A message that never succeeds holds back its key
 
-`durably-outbox` retries a message until it is sent. It has no limit on attempts.
+The outbox retries a message until it is sent. It has no limit on attempts.
 
-- A dispatcher takes only the oldest message of a key. While that message fails, the later messages of its key wait, and the other keys keep going. `durably-outbox/tests/outbox.rs`: `a_failing_message_is_retried_with_growing_delays_and_holds_back_the_rest_of_its_key`.
-- A message that can never be sent, such as one its receiver always refuses, blocks its key until someone calls `cancel`, which deletes it unless a dispatcher is sending it. The crate never calls it by itself: the application decides who may drop a message, what else finishes its work, and records it. A send that failed before may have reached the receiver.
+- A dispatcher takes only the oldest message of a key. While that message fails, the later messages of its key wait, and the other keys keep going. `tests/outbox.rs`: `a_failing_message_is_retried_with_growing_delays_and_holds_back_the_rest_of_its_key`.
+- A message that can never be sent, such as one its receiver always refuses, blocks its key until someone calls `cancel`, which deletes it unless a dispatcher is sending it. durably never calls it by itself: the application decides who may drop a message, what else finishes its work, and records it. A send that failed before may have reached the receiver.
 - A message whose send panics every time is such a message. Inside `Dispatcher::run` it is retried like one that fails, so it blocks its key and no other.
-- You see it through `durably_outbox::waiting`, whose age does not go back when the message is retried, and through `durably_outbox::late`, which lists it with `attempts` and `last_error`.
+- You see it through `durably::outbox::waiting`, whose age does not go back when the message is retried, and through `durably::outbox::late`, which lists it with `attempts` and `last_error`.
 
 ## No dead letter
 
-No crate moves work it gave up on to another table.
+No module moves work it gave up on to another table.
 
-- `durably-outbox` never gives up, see above.
-- `durably-deadline` gives up after `WorkerConfig::max_attempts`. The deadline stays in `durably_deadline` with `failed_at` set and does not run by itself. `failed` and `late` list these deadlines, `run_again` makes one due at once with all its attempts, and `cancel` deletes one. Nothing calls `run_again` for you: the application decides who may, and records it. With `max_attempts` at `u32::MAX` a deadline is never marked failed and is retried for good, and `overdue` and `late` then show the deadline that keeps failing, since the time it was first due.
-- `durably-saga` does not park a message. A message for an instance in a state this version cannot read fails with `Error::UnknownState`, and the caller must not acknowledge it, so it waits in the broker it came from.
+- The outbox never gives up, see above.
+- The deadline worker gives up after `WorkerConfig::max_attempts`. The deadline stays in `durably_deadline` with `failed_at` set and does not run by itself. `failed` and `late` list these deadlines, `run_again` makes one due at once with all its attempts, and `cancel` deletes one. Nothing calls `run_again` for you: the application decides who may, and records it. With `max_attempts` at `u32::MAX` a deadline is never marked failed and is retried for good, and `overdue` and `late` then show the deadline that keeps failing, since the time it was first due.
+- A saga does not park a message. A message for an instance in a state this version cannot read fails with `Error::UnknownState`, and the caller must not acknowledge it, so it waits in the broker it came from.
 - An instance of a saga that waits with no deadline, or whose deadline failed, waits until a message arrives. Nothing ends it.
 
 ## Work can happen more than once
 
-- `Transport::send` runs twice when a dispatcher dies between the send and the delete, and when a send outlives its lease. `durably-outbox/tests/failpoints.rs` shows two sends at the fail point `outbox-after-send`.
+- `Transport::send` runs twice when a dispatcher dies between the send and the delete, and when a send outlives its lease. `tests/outbox_failpoints.rs` shows two sends at the fail point `outbox-after-send`.
 - `DeadlineHandler::handle` runs again after an error, a crash or a lease that ended. Only its writes on the connection it receives are undone.
 - A command of a saga is a message of the outbox, so its receiver gets it at least once.
 - A message that `forget` or `forget_ended` deleted the record of is a first message when it arrives again. A message that starts a saga starts it again once the instance and the record are both gone.
@@ -33,15 +33,15 @@ No crate moves work it gave up on to another table.
 
 ## Work can be dropped
 
-- `deliver` keeps the record of a message id for the kind of saga, not for the instance. A message id that reaches a second instance of the same kind is `Delivery::Duplicate` there and changes nothing, so a sender that gives one id to a message for several instances moves only the first. `durably-saga/tests/saga.rs`: `a_message_id_is_one_message_for_every_instance_of_a_kind`.
+- `deliver` keeps the record of a message id for the kind of saga, not for the instance. A message id that reaches a second instance of the same kind is `Delivery::Duplicate` there and changes nothing, so a sender that gives one id to a message for several instances moves only the first. `tests/saga.rs`: `a_message_id_is_one_message_for_every_instance_of_a_kind`.
 
 ## Order
 
 - The outbox keeps the order within a key and no order between keys.
 - The order within a key holds only while each send finishes within its lease. A dispatcher whose send outlives its lease can deliver its message after the dispatcher that took the message over has sent later messages of the key.
-- A worker of `durably-deadline` takes the deadline that has been due the longest, but several workers finish in any order, and a deadline that is tried again runs after younger ones. Do not rely on an order between deadlines.
-- `durably-inbox` orders nothing.
-- `read_all` of `durably-events` follows the order in which the transactions began, not the order of their commits and not the order of `recorded_at`. It does not tell which of two streams changed first.
+- A deadline worker takes the deadline that has been due the longest, but several workers finish in any order, and a deadline that is tried again runs after younger ones. Do not rely on an order between deadlines.
+- The inbox orders nothing.
+- `read_all` of the events module follows the order in which the transactions began, not the order of their commits and not the order of `recorded_at`. It does not tell which of two streams changed first.
 
 ## No upper bound on a delay
 
@@ -68,14 +68,14 @@ No crate moves work it gave up on to another table.
 - A panic in a step outside the transport or the handler is counted and the worker goes on, but the row the step had taken keeps its lease, 60 seconds when you change nothing, and no error is written into it.
 - `run_once` catches nothing. A panic of a transport or a handler unwinds into its caller, and the row waits for its lease.
 - The count of panics lives in the process. It starts at 0 with each process and is lost when the process ends, so read it as a rate.
-- `run` returns only when its shutdown future completes. If the task that runs it is cancelled or its runtime stops, nothing in the crates says so: watch the task.
+- `run` returns only when its shutdown future completes. If the task that runs it is cancelled or its runtime stops, nothing in durably says so: watch the task.
 
 ## One database
 
-- A crate writes into the database of the transaction you pass. A change in another database, a message broker or another service is not part of that transaction.
-- Every worker of a table reads the same table, so the workers of all your processes share one PostgreSQL server for it. The crates do not split a table over servers.
-- The table names are fixed. The crates take no prefix and no schema name: set the `search_path` of the connections.
-- A copy of `durably_event` into another server keeps its transaction numbers. Before you append there, the transaction counter of the new server must be above the highest of them, see the README of [durably-events](../durably-events/README.md#the-table).
+- durably writes into the database of the transaction you pass. A change in another database, a message broker or another service is not part of that transaction.
+- Every worker of a table reads the same table, so the workers of all your processes share one PostgreSQL server for it. durably does not split a table over servers.
+- The table names are fixed. durably takes no prefix and no schema name: set the `search_path` of the connections.
+- A copy of `durably_event` into another server keeps its transaction numbers. Before you append there, the transaction counter of the new server must be above the highest of them, see [The table of the events docs](docs/events.md#the-table).
 
 ## Locks
 
@@ -86,12 +86,12 @@ No crate moves work it gave up on to another table.
 ## Growth
 
 - `durably_inbox` grows by one row for each message and consumer, and `durably_saga` by one row for each instance, until you call `forget` and `forget_ended`.
-- `durably_event` only grows. `durably-events` has no snapshots, and `load` reads a stream from its first event.
+- `durably_event` only grows. The events module has no snapshots, and `load` reads a stream from its first event.
 - A failed deadline stays until you delete it.
 
 ## Throughput
 
-The throughput of the crates is not measured. [#155](https://github.com/chrysaor/jaypay-rs/issues/155) is the load test that will measure how many top-ups a second JayPay completes on them and what stops it first, and it is open.
+The throughput of durably is not measured. No load test has run against it.
 
 What the source says before any measurement:
 
@@ -110,6 +110,6 @@ These limits and assumptions are read from the source. No test shows them.
 - No test deadlocks two publishers or two steps.
 - No test builds with `panic = "abort"`.
 - No test panics a transport or a handler that holds a lock of its own, or panics in the middle of a statement on the connection of a handler.
-- No test panics a step of `DeadlineWorker::run` outside its handler. `durably-outbox/tests/failpoints.rs` does it for a dispatcher, and `durably-core/src/lib.rs` for the loop both share.
+- No test panics a step of `DeadlineWorker::run` outside its handler. `tests/outbox_failpoints.rs` does it for a dispatcher, and `src/worker/run.rs` for the loop both share.
 - No test checks the order in which deadlines run, or a handler that cancels its own deadline.
 - No test measures a delay under load.

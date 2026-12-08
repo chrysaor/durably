@@ -8,7 +8,7 @@ A runner that follows `read_all` of the events module for a named projection: yo
 - Of any number of runners with one name, in any number of processes, one holds the projection at a time, by a lease in the database. When it stops, another takes over after the lease ends, or at once when the first one was shut down through `run`.
 - A runner that lost its lease while it applied an event rolls that event back. The runner that took over applies it.
 - The events reach the handler in the order of `read_all`, one at a time.
-- A handler that returns an error or panics stops the projection at that event. The failure is counted and recorded with its error, the runner tries the same event again after the poll interval, and it never skips to the next event.
+- A handler that returns an error or panics stops the projection at that event, and so does a transaction the database refuses, such as one in which a statement of the handler failed and the handler said nothing. The failure is counted and recorded with its error, the runner tries the same event again after the poll interval, and it never skips to the next event.
 - `status` tells the position, the events applied, the failures, the event the projection is stopped at, and how far it is behind, in events and in time.
 
 ## What it does not guarantee

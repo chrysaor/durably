@@ -29,7 +29,9 @@ pub trait Projection: Send + Sync {
     /// An error rolls the transaction back and stops the projection at this
     /// event: the runner counts the failure, records it, and tries the same
     /// event again after the poll interval. It never goes on to the next
-    /// event.
+    /// event. A handler that returns `Ok` after the database refused one of
+    /// its statements stops the projection the same way, because the
+    /// transaction can no longer commit.
     fn apply(
         &self,
         conn: &mut PgConnection,
@@ -71,7 +73,8 @@ pub enum Outcome {
         /// The position of the last of them.
         position: Position,
     },
-    /// The handler refused this event. The projection stays before it.
+    /// The handler refused this event, or the database refused the
+    /// transaction the handler wrote in. The projection stays before it.
     Stopped {
         /// The event the projection stopped at.
         event: Uuid,
@@ -341,6 +344,18 @@ impl<P: Projection> Runner<P> {
         Ok(())
     }
 
+    async fn unwritten(
+        &self,
+        event: &Recorded,
+        error: sqlx::Error,
+    ) -> Result<Option<Outcome>, sqlx::Error> {
+        tracing::warn!(projection = %self.name, event = %event.id, %error, "the projection stopped at an event whose transaction the database refused");
+        match self.stop(event, &error.to_string()).await {
+            Ok(()) => Ok(Some(Outcome::Stopped { event: event.id })),
+            Err(_) => Err(error),
+        }
+    }
+
     async fn step(&self, outliving_panics: bool) -> Result<Option<Outcome>, sqlx::Error> {
         let Some(mut at) = self.claim().await? else {
             return Ok(None);
@@ -355,12 +370,21 @@ impl<P: Projection> Runner<P> {
                 self.stop(event, &error.to_string()).await?;
                 return Ok(Some(Outcome::Stopped { event: event.id }));
             }
-            if !self.advance(&mut tx, at, event.position).await? {
+            let moved = match self.advance(&mut tx, at, event.position).await {
+                Ok(moved) => moved,
+                Err(error) => {
+                    drop(tx);
+                    return self.unwritten(event, error).await;
+                }
+            };
+            if !moved {
                 tx.rollback().await?;
                 tracing::warn!(projection = %self.name, "the projection was taken over while it applied an event");
                 return Ok(Some(Outcome::Fenced));
             }
-            tx.commit().await?;
+            if let Err(error) = tx.commit().await {
+                return self.unwritten(event, error).await;
+            }
             at = event.position;
             applied += 1;
         }

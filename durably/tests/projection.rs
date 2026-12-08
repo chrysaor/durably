@@ -66,6 +66,7 @@ async fn rows(pool: &PgPool, table: Table) -> Vec<(String, i64)> {
 struct Pages {
     table: Table,
     refuses: Option<i64>,
+    breaks: Option<i64>,
     refusing: Arc<AtomicBool>,
     calls: Arc<AtomicU32>,
     entered: Arc<Notify>,
@@ -78,6 +79,7 @@ impl Pages {
         Pages {
             table,
             refuses: None,
+            breaks: None,
             refusing: Arc::new(AtomicBool::new(true)),
             calls: Arc::new(AtomicU32::new(0)),
             entered: Arc::new(Notify::new()),
@@ -103,6 +105,11 @@ impl Pages {
         self
     }
 
+    fn breaking_its_transaction_at(mut self, pages: i64) -> Pages {
+        self.breaks = Some(pages);
+        self
+    }
+
     fn waiting(mut self) -> (Pages, Arc<Notify>) {
         let gate = Arc::new(Notify::new());
         self.waits = Some(gate.clone());
@@ -122,6 +129,10 @@ impl Projection for Pages {
             .bind(pages)
             .execute(&mut *conn)
             .await?;
+        if self.breaks == Some(pages) && self.refusing.load(Ordering::SeqCst) {
+            let _ = sqlx::query("SELECT 1 / 0").execute(&mut *conn).await;
+            return Ok(());
+        }
         if self.refuses == Some(pages) && self.refusing.load(Ordering::SeqCst) {
             return Err(format!("{pages} pages are refused").into());
         }
@@ -347,6 +358,37 @@ async fn an_event_the_handler_refuses_stops_the_projection_there_is_counted_and_
     assert_eq!(healed.last_error, None);
     assert_eq!(healed.stopped_for, None);
     assert!(healed.caught_up());
+}
+
+#[tokio::test]
+async fn a_handler_that_broke_its_transaction_and_said_nothing_stops_the_projection_and_is_counted()
+{
+    let db = database().await;
+    let pool = db.pool().await;
+    read(&pool, "a", 1).await;
+    read(&pool, "a", 13).await;
+    let pages = Pages::into(OLD).breaking_its_transaction_at(13);
+    let runner = runner(&pool, "pages", pages.clone());
+    let broken = read_all(&pool, Position::START, 10).await.unwrap()[1].id;
+
+    let first = runner.run_once().await.unwrap();
+
+    assert_eq!(first, Some(Outcome::Stopped { event: broken }));
+    assert_eq!(rows(&pool, OLD).await, [("a".to_owned(), 1)]);
+    let stopped = status(&pool, "pages").await.unwrap().unwrap();
+    assert_eq!(stopped.applied, 1);
+    assert_eq!(stopped.failures, 1);
+    assert_eq!(stopped.failed_event, Some(broken));
+    assert!(stopped.last_error.unwrap().contains("aborted"));
+
+    pages.refusing.store(false, Ordering::SeqCst);
+    until_idle(&runner).await;
+
+    assert_eq!(rows(&pool, OLD).await, [("a".to_owned(), 14)]);
+    assert_eq!(
+        status(&pool, "pages").await.unwrap().unwrap().failed_event,
+        None
+    );
 }
 
 #[tokio::test]

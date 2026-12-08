@@ -4,10 +4,10 @@
 
 use std::time::Duration;
 
-#[cfg(any(feature = "outbox", feature = "deadline"))]
+#[cfg(any(feature = "outbox", feature = "deadline", feature = "projection"))]
 mod run;
 
-#[cfg(any(feature = "outbox", feature = "deadline"))]
+#[cfg(any(feature = "outbox", feature = "deadline", feature = "projection"))]
 pub use self::run::{Panicked, Panics, run_until};
 
 /// The error a handler or a transport returns when it fails.

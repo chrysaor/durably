@@ -10,10 +10,11 @@
 //! | `deadline` | [`deadline`] | Stores deadlines in your transaction and runs each due one through your handler. |
 //! | `saga` | [`saga`] | Runs state machines whose steps each commit in one transaction with their messages and deadline. |
 //! | `events` | [`events`] | Appends events to streams in your transaction and reads every event in an order that never skips one. |
+//! | `projection` | [`projection`] | Follows every event for a named read model, with its position in the transaction of the rows and a lease. |
 //!
 //! The tables come from the `MIGRATIONS` of each module. [`migrations`]
 //! returns those of every module the features turn on, in the order they
-//! apply: outbox, inbox, deadline, saga, events.
+//! apply: outbox, inbox, deadline, saga, events, projection.
 #![warn(missing_docs)]
 
 mod worker;
@@ -28,11 +29,13 @@ pub mod events;
 pub mod inbox;
 #[cfg(feature = "outbox")]
 pub mod outbox;
+#[cfg(feature = "projection")]
+pub mod projection;
 #[cfg(feature = "saga")]
 pub mod saga;
 
 /// The SQL that creates the tables of every module the features turn on, in
-/// the order outbox, inbox, deadline, saga, events, and in each module oldest
+/// the order outbox, inbox, deadline, saga, events, projection, and in each module oldest
 /// first. It is the concatenation of their `MIGRATIONS`.
 ///
 /// Apply each entry once, in this order. A later release adds new entries to
@@ -52,6 +55,8 @@ pub fn migrations() -> Vec<&'static str> {
         saga::MIGRATIONS,
         #[cfg(feature = "events")]
         events::MIGRATIONS,
+        #[cfg(feature = "projection")]
+        projection::MIGRATIONS,
     ];
     modules.concat()
 }
@@ -71,6 +76,8 @@ mod tests {
             crate::saga::MIGRATIONS,
             #[cfg(feature = "events")]
             crate::events::MIGRATIONS,
+            #[cfg(feature = "projection")]
+            crate::projection::MIGRATIONS,
         ];
         let mut rest = crate::migrations();
 

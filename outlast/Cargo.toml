@@ -1,0 +1,80 @@
+[package]
+name = "outlast"
+description = "Outbox, inbox, deadlines and sagas on PostgreSQL, for services that run as several processes that can stop at any time."
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["outbox", "saga", "postgres", "inbox", "deadline"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["outbox", "inbox", "deadline", "saga", "events", "projection"]
+outbox = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing", "dep:uuid", "sqlx/json"]
+inbox = ["dep:sqlx", "dep:uuid"]
+deadline = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing", "dep:uuid", "sqlx/json"]
+saga = ["outbox", "inbox", "deadline"]
+events = ["dep:serde", "dep:serde_json", "dep:sqlx", "dep:time", "dep:uuid", "sqlx/json", "sqlx/time"]
+projection = ["events", "dep:tokio", "dep:tracing"]
+failpoints = ["outbox", "dep:fail-parallel", "fail-parallel/failpoints"]
+
+[dependencies]
+fail-parallel = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["uuid"] }
+time = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "time"] }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+outlast-testkit = { path = "../outlast-testkit" }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[[test]]
+name = "outbox"
+required-features = ["outbox"]
+
+[[test]]
+name = "outbox_failpoints"
+required-features = ["outbox", "failpoints"]
+
+[[test]]
+name = "inbox"
+required-features = ["inbox"]
+
+[[test]]
+name = "deadline"
+required-features = ["deadline"]
+
+[[test]]
+name = "saga"
+required-features = ["saga"]
+
+[[test]]
+name = "saga_booking"
+required-features = ["saga"]
+
+[[test]]
+name = "saga_failpoints"
+required-features = ["saga", "failpoints"]
+
+[[test]]
+name = "events"
+required-features = ["events"]
+
+[[example]]
+name = "trip"
+test = true
+required-features = ["saga"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[test]]
+name = "projection"
+required-features = ["projection"]

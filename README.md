@@ -145,7 +145,7 @@ ALTER TABLE outlast_event RENAME CONSTRAINT durably_event_event_id TO outlast_ev
 ALTER TABLE outlast_event RENAME CONSTRAINT durably_event_stream_version TO outlast_event_stream_version;
 ```
 
-A primary key or a sequence that PostgreSQL named after the old table keeps its name, which changes nothing. A process with `durably` 0.1.0 cannot run on the renamed tables. To run both for a while, add a view under each old name, `CREATE VIEW durably_outbox AS SELECT * FROM outlast_outbox`, and drop it when the last old process is gone. The tests of 0.1.0 pass on such views. `TRUNCATE` does not work through a view, and the crate never truncates. The migrations of 0.1.0 are the migrations of 0.2.0 with the new names, so mark them as applied in your migration tool, do not run them again.
+A primary key or a sequence that PostgreSQL named after the old table keeps its name, which changes nothing. The rows need no change: a saga stores its deadlines and its inbox records under `durably-saga:<kind>`, the name 0.1.0 gave them, so that a deadline which waits and a message which was handled stay known. Use 0.2.1 or newer for a database of 0.1.0. 0.2.0 stored them under `outlast-saga:<kind>` and did not know the old ones. A process with `durably` 0.1.0 cannot run on the renamed tables. To run both for a while, add a view under each old name, `CREATE VIEW durably_outbox AS SELECT * FROM outlast_outbox`, and drop it when the last old process is gone. The tests of 0.1.0 pass on such views. `TRUNCATE` does not work through a view, and the crate never truncates. The migrations of 0.1.0 are the migrations of 0.2.0 with the new names, so mark them as applied in your migration tool, do not run them again.
 
 ## License
 

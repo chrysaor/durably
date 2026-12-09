@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
+### Fixed
+
+- A saga stores its deadlines and its inbox records under `durably-saga:<kind>` again, the name 0.1.0 gave them. 0.2.0 renamed that stored name with the crate, so a saga on a database of 0.1.0 did not run a deadline that waited and took a message again that it had handled. A database that 0.2.0 wrote for a saga renames them back: `UPDATE outlast_deadline SET kind = replace(kind, 'outlast-saga:', 'durably-saga:') WHERE kind LIKE 'outlast-saga:%'` and the same for `consumer` of `outlast_inbox`.
+
 ## [0.2.0] - 2026-12-09
 
 ### Changed
@@ -31,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The example `trip`, a saga with two steps and a compensation.
 - `GUARANTEES.md` and `LIMITS.md`, which say what durably guarantees, with the test for each guarantee, and where it stops.
 
-[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/chrysaor/outlast/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/chrysaor/outlast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/chrysaor/outlast/releases/tag/v0.1.0

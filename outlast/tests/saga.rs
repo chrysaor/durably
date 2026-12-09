@@ -382,7 +382,7 @@ async fn a_message_that_starts_a_saga_stores_its_state_effect_command_and_deadli
     assert_eq!(row.deadline, Some(stored[0].0));
     assert_eq!(
         (stored[0].1.as_str(), &stored[0].2),
-        ("outlast-saga:tally", &json!("t1"))
+        ("durably-saga:tally", &json!("t1"))
     );
     let waits = seconds_until_due(&pool, stored[0].0).await;
     assert!(waits > 55.0 && waits <= 60.0, "waits {waits}s");
@@ -1006,7 +1006,7 @@ async fn a_deadline_that_reaches_an_instance_after_it_ended_performs_nothing() {
     let calls_before = reminder.calls.load(std::sync::atomic::Ordering::SeqCst);
     let claimed = Deadline {
         id: DeadlineId(Uuid::new_v4()),
-        kind: "outlast-saga:reminder".to_owned(),
+        kind: "durably-saga:reminder".to_owned(),
         payload: json!("r1"),
         attempt: 1,
     };
@@ -1022,4 +1022,43 @@ async fn a_deadline_that_reaches_an_instance_after_it_ended_performs_nothing() {
         calls_before
     );
     assert!(saga(&pool, "reminder", "r1").await.unwrap().ended);
+}
+
+#[tokio::test]
+async fn a_message_that_durably_0_1_0_recorded_for_a_saga_is_a_duplicate_and_a_deadline_it_stored_runs()
+ {
+    let db = database().await;
+    let pool = db.pool().await;
+    let seen = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO outlast_inbox (consumer, message_id) VALUES ('durably-saga:tally', $1)",
+    )
+    .bind(seen)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let delivery = send(&pool, &Counter::new("a"), seen, Note::Open("t1"))
+        .await
+        .unwrap();
+
+    assert_eq!(delivery, Delivery::Duplicate);
+    assert_eq!(
+        saga(&pool, "tally", "t1").await.map(|row| row.version),
+        None
+    );
+
+    took(&pool, &Counter::new("a"), Note::Open("t2")).await;
+    sqlx::query("UPDATE outlast_deadline SET kind = 'durably-saga:tally'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    make_due(&pool).await;
+    let ran = worker(pool.clone(), Counter::new("b"))
+        .run_once()
+        .await
+        .unwrap();
+
+    assert!(ran.is_some(), "the deadline of 0.1.0 was not run");
+    assert!(saga(&pool, "tally", "t2").await.unwrap().ended);
 }

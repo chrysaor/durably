@@ -402,8 +402,10 @@ impl<S: Saga> DeadlineHandler for Timeouts<S> {
     }
 }
 
+const STORED_SCOPE: &str = "durably-saga";
+
 fn scoped<S: Saga>() -> String {
-    format!("outlast-saga:{}", S::KIND)
+    format!("{STORED_SCOPE}:{}", S::KIND)
 }
 
 struct Instance {

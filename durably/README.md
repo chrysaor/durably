@@ -11,6 +11,7 @@ durably is a Rust library for the transactional outbox, the inbox, deadlines, sa
 | `deadline` | A deadline is due by the database clock and never runs before. `DeadlineHandler::handle` runs at least once for each due deadline, and its writes on the connection it receives commit once | That a call outside the database runs once. An upper bound on how late a deadline runs. An order between deadlines. Retries for good: after `WorkerConfig::max_attempts` a deadline is marked failed and waits for you |
 | `saga` | A step stores its state, its effects, its commands, its deadline and the inbox record of its message in one transaction. The steps of one instance run one after the other. A message id is applied once for each kind of saga | That a command is sent once: commands are sent at least once. A message for an instance in a state this version cannot read is not parked. Ended instances stay until you call `forget_ended` |
 | `events` | An append commits with your transaction, at the version you expect. One event is stored for each event id. A reader that follows `read_all` sees each committed event once, in one order that never changes | `read_all` follows the order in which transactions began, not the order of their commits. A transaction that stays open holds every reader back. No snapshots and no subscriptions |
+| `projection` | A named projection keeps its position in the transaction that wrote its rows, so an event is applied once. One runner holds a projection at a time, by a lease. An event the handler refuses stops the projection there and is counted | At least once to the handler. One runner, one event at a time. A read model is rebuilt under a new name, never in place |
 
 Every part relies on one PostgreSQL database and on the transaction you pass. A lease is not extended, so a send or a handler must finish within it. The throughput is not measured.
 
@@ -75,7 +76,7 @@ The message is sent at least once, so the receiver must drop a repeat by `Messag
 
 ## Migrations
 
-durably does not create its tables by itself. `durably::migrations()` returns the SQL of every part that the features turn on, in the order it applies: outbox, inbox, deadline, saga, events. Each part also has its own list, such as `durably::outbox::MIGRATIONS`.
+durably does not create its tables by itself. `durably::migrations()` returns the SQL of every part that the features turn on, in the order it applies: outbox, inbox, deadline, saga, events, projection. Each part also has its own list, such as `durably::outbox::MIGRATIONS`.
 
 Apply each entry once, in order, with your migration tool. A later release adds new entries to the end of a part's list, so record an applied entry by its text, or by its part and its place in that part, not by its place in the whole list. On a new database, without a migration tool:
 
@@ -99,9 +100,10 @@ The table names are fixed: `durably_outbox`, `durably_inbox`, `durably_deadline`
 | `deadline` | `durably::deadline` | Stores deadlines in your transaction and runs each due one through a handler you write, with retries |
 | `saga` | `durably::saga` | Runs state machines whose steps each commit in one transaction with their effects, commands, deadline and inbox record. Turns on `outbox`, `inbox` and `deadline` |
 | `events` | `durably::events` | Appends events to streams in your transaction, at the version you expect, and reads every event in one order that never skips one |
+| `projection` | `durably::projection` | Follows every event for a named read model: the position commits with the rows, one runner at a time holds it by a lease, and `status` tells how far it is behind. Turns on `events` |
 | `failpoints` | | Stops a dispatcher or a saga step at a named place, for fault tests. Off by default. Brings the `fail-parallel` crate |
 
-The default features are `outbox`, `inbox`, `deadline`, `saga` and `events`.
+The default features are `outbox`, `inbox`, `deadline`, `saga`, `events` and `projection`.
 
 ## Requirements
 

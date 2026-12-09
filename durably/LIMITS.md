@@ -79,6 +79,8 @@ No module moves work it gave up on to another table.
 
 ## Locks
 
+- A runner that took a projection over does not interrupt a handler of the runner before it that is still at work. Where both write the same row it waits for that transaction to end.
+- A handler of a projection that never succeeds stops its projection for good. Nothing skips the event. Fix the handler, or rebuild under a new name with a handler that takes the event.
 - `publish` takes a transaction-scoped advisory lock on a hash of `durably_outbox:` and the key. Two transactions that publish for the same two keys in opposite orders can deadlock, and PostgreSQL aborts one of them. Two keys with the same hash wait for each other without need. The lock shares the 64-bit advisory lock space of the database with the advisory locks of your own code.
 - `deliver` locks the row of its instance. A transaction that locks rows before it calls `deliver`, while another step of the instance locks the same rows after it, can deadlock.
 - A handler must not `cancel` the deadline it runs. The worker then finds the deadline gone and rolls the run back.
@@ -86,11 +88,13 @@ No module moves work it gave up on to another table.
 ## Growth
 
 - `durably_inbox` grows by one row for each message and consumer, and `durably_saga` by one row for each instance, until you call `forget` and `forget_ended`.
+- `durably_projection` keeps one row for each name until you call `remove`. The rows of a read model are yours to drop.
 - `durably_event` only grows. The events module has no snapshots, and `load` reads a stream from its first event.
 - A failed deadline stays until you delete it.
 
 ## Throughput
 
+- A projection is applied by one runner, one event in one transaction, so it is bounded by one process and one connection.
 The throughput of durably is not measured. No load test has run against it.
 
 What the source says before any measurement:

@@ -10,7 +10,7 @@ RUST_IMAGE=rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf324
 CARGO_DENY_VERSION=0.22.2
 CARGO_DENY_SHA256_AARCH64=e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
 CARGO_DENY_SHA256_X86_64=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
-FEATURE_SETS=("" outbox inbox deadline saga events)
+FEATURE_SETS=("" outbox inbox deadline saga events projection)
 ALL_STEPS=(fmt clippy test doctest doc deny english actionlint gitleaks msrv)
 
 pull_image() {

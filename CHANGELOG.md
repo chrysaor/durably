@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `durably::projection`: a `Runner` follows `read_all` for a named projection. The position moves in the transaction in which your `Projection` wrote its rows, one runner at a time holds a projection by a lease, an event the handler refuses stops the projection and is counted, and `status` tells the position, the failures and the lag. A read model is rebuilt under a new name. It adds the table `durably_projection`.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

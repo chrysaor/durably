@@ -13,6 +13,7 @@ The paths of the tests are relative to the `durably` directory of the repository
 | `deadline` | `DeadlineHandler::handle` runs at least once for each due deadline. Its writes on the connection it receives commit once | None that you can rely on | The deadline, until a handler succeeded and its transaction committed |
 | `saga` | The writes of a step commit once for each message id. Its commands are sent at least once | The steps of one instance run one after the other, and its commands are sent in the order of the steps | The state of the last step that committed, with its commands and its deadline |
 | `events` | An event is stored once for each event id | The events of one stream by version. `read_all` has one order that never changes | Every event of a transaction that committed |
+| `projection` | `Projection::apply` runs at least once for each event. Its writes on the connection it receives commit once, with the position | The order of `read_all`, one event at a time | The rows and the position of the last event whose transaction committed |
 
 ## What every module relies on
 
@@ -118,6 +119,18 @@ The paths of the tests are relative to the `durably` directory of the repository
 | A reader that follows `read_all` in pages sees each committed event once and each stream in order. It does not pass a transaction that is still open | `pg_snapshot_xmin(pg_current_snapshot())` and the transaction number stored with each event | `tests/events.rs`: `reading_everything_in_pages_sees_each_event_once_and_each_stream_in_order`, `reading_everything_does_not_pass_a_transaction_that_is_still_open`, `the_events_of_a_transaction_are_read_together_in_the_order_the_transactions_began`, `an_append_from_a_transaction_older_than_the_last_event_of_the_stream_goes_after_it` |
 | `load` folds a state from the events of its stream and answers the version to append at | `read_stream` | `tests/events.rs`: `a_state_is_folded_from_the_events_of_its_stream` |
 | An event keeps its id, its metadata and the time of the database | The row | `tests/events.rs`: `an_event_keeps_its_id_its_metadata_and_the_time_of_the_database` |
+
+## Projection
+
+| Guarantee | Relies on | Test |
+| --- | --- | --- |
+| Every event is applied once, in the order of `read_all`, and the position moves with the rows | The position is updated in the transaction of the handler | `tests/projection.rs`: `every_event_is_applied_once_in_batches_and_the_position_follows` |
+| A runner that starts after another stopped goes on from the stored position | The row of the projection | `tests/projection.rs`: `a_runner_that_starts_after_another_stopped_goes_on_from_its_position_and_applies_no_event_twice` |
+| Two runners do not run one projection together, and the second takes over when the first gives it up | The lease token and its end, by the database clock | `tests/projection.rs`: `a_second_runner_does_nothing_while_the_first_holds_the_projection_and_takes_over_when_it_is_given_up` |
+| A runner whose lease ended in the middle of an event is rolled back, and the runner that took over applies the event once | The update of the position names the lease token | `tests/projection.rs`: `a_runner_whose_lease_ended_in_the_middle_of_an_event_is_rolled_back_and_the_one_that_took_over_applies_it_once`, `the_runner_that_took_over_waits_for_the_rows_a_late_handler_still_holds_and_the_event_is_applied_once` |
+| An event the handler refuses stops the projection at that event. The failure is counted and recorded, and nothing after it is applied until the handler takes it | The position does not move without a commit of the handler | `tests/projection.rs`: `an_event_the_handler_refuses_stops_the_projection_there_is_counted_and_is_applied_when_the_handler_takes_it` |
+| A projection under a new name is built from the first event into the same rows while the old one serves, and `status` tells when it has caught up | Each name has its own position | `tests/projection.rs`: `a_projection_under_a_new_name_is_rebuilt_from_the_first_event_into_the_same_rows_while_the_old_one_serves` |
+| `run` follows new events, outlives a panic of the handler, which counts as a failure, and gives the projection up on shutdown | The worker loop | `tests/projection.rs`: `a_running_runner_follows_new_events_outlives_a_panic_of_its_handler_and_gives_the_projection_up_on_shutdown` |
 
 ## The worker loop
 

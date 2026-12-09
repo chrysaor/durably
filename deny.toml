@@ -5,7 +5,7 @@ all-features = true
 unmaintained = "all"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar comes with testcontainers 0.28.0, the newest release, which only the unpublished durably-testkit uses in tests" },
+    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar comes with testcontainers 0.28.0, the newest release, which only the unpublished outlast-testkit uses in tests" },
 ]
 
 [licenses]

@@ -36,8 +36,8 @@ step_clippy() {
   local features
   cargo clippy --locked --workspace --all-targets --all-features -- -D warnings || return
   for features in "${FEATURE_SETS[@]}"; do
-    echo "clippy: durably with features [${features}]"
-    cargo clippy --locked -p durably --lib --no-default-features ${features:+--features "$features"} -- -D warnings || return
+    echo "clippy: outlast with features [${features}]"
+    cargo clippy --locked -p outlast --lib --no-default-features ${features:+--features "$features"} -- -D warnings || return
   done
 }
 

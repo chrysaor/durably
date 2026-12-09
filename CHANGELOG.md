@@ -6,9 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
+### Changed
+
+- The crate is named `outlast`. It was `durably` in 0.1.0, one letter away from another crate on crates.io. The package, the library, the test kit `outlast-testkit` and every table, index and constraint the migrations create take the new name: `outlast_outbox`, `outlast_inbox`, `outlast_deadline`, `outlast_saga`, `outlast_event` and `outlast_projection`. A database that holds the tables of `durably` 0.1.0 renames them before it runs this version, see "Coming from durably 0.1.0" in the README.
+
 ### Added
 
-- `durably::projection`: a `Runner` follows `read_all` for a named projection. The position moves in the transaction in which your `Projection` wrote its rows, one runner at a time holds a projection by a lease, an event the handler refuses stops the projection and is counted, and `status` tells the position, the failures and the lag. A read model is rebuilt under a new name. It adds the table `durably_projection`.
+- `outlast::projection`: a `Runner` follows `read_all` for a named projection. The position moves in the transaction in which your `Projection` wrote its rows, one runner at a time holds a projection by a lease, an event the handler refuses stops the projection and is counted, and `status` tells the position, the failures and the lag. A read model is rebuilt under a new name. It adds the table `outlast_projection`.
 
 ## [0.1.0] - 2026-12-08
 
@@ -25,5 +31,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The example `trip`, a saga with two steps and a compensation.
 - `GUARANTEES.md` and `LIMITS.md`, which say what durably guarantees, with the test for each guarantee, and where it stops.
 
-[Unreleased]: https://github.com/chrysaor/durably/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/chrysaor/durably/releases/tag/v0.1.0
+[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/chrysaor/outlast/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/chrysaor/outlast/releases/tag/v0.1.0

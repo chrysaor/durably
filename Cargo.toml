@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["durably", "durably-testkit"]
+members = ["outlast", "outlast-testkit"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/chrysaor/durably"
+repository = "https://github.com/chrysaor/outlast"
 
 [workspace.dependencies]
 fail-parallel = "0.6.0"

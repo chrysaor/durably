@@ -1,0 +1,13 @@
+[package]
+name = "outlast-testkit"
+description = "PostgreSQL in a container for the outlast integration tests."
+version = "0.2.0"
+edition.workspace = true
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+sqlx.workspace = true
+tokio = { workspace = true, features = ["time"] }
+testcontainers.workspace = true

@@ -101,6 +101,7 @@ The table names are fixed: `outlast_outbox`, `outlast_inbox`, `outlast_deadline`
 | `saga` | `outlast::saga` | Runs state machines whose steps each commit in one transaction with their effects, commands, deadline and inbox record. Turns on `outbox`, `inbox` and `deadline` |
 | `events` | `outlast::events` | Appends events to streams in your transaction, at the version you expect, and reads every event in one order that never skips one |
 | `projection` | `outlast::projection` | Follows every event for a named read model: the position commits with the rows, one runner at a time holds it by a lease, and `status` tells how far it is behind. Turns on `events` |
+| `projection` | `outlast::relay` | Follows every event for a named relay and delivers each read to something outside the database, at least once, without a connection of the pool while it delivers |
 | `failpoints` | | Stops a dispatcher or a saga step at a named place, for fault tests. Off by default. Brings the `fail-parallel` crate |
 
 The default features are `outbox`, `inbox`, `deadline`, `saga`, `events` and `projection`.

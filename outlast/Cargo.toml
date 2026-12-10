@@ -79,3 +79,7 @@ all-features = true
 [[test]]
 name = "projection"
 required-features = ["projection"]
+
+[[test]]
+name = "relay"
+required-features = ["projection"]

@@ -265,24 +265,121 @@ pub async fn remove<'c>(executor: impl PgExecutor<'c>, name: &str) -> Result<boo
 /// One of them holds the projection at a time, and another takes over when
 /// it stops.
 pub struct Runner<P> {
-    pool: PgPool,
-    name: String,
+    seat: Seat,
     projection: P,
     config: RunnerConfig,
-    token: Uuid,
     panics: Panics,
     part: Option<Part>,
+}
+
+pub(crate) struct Seat {
+    pub(crate) pool: PgPool,
+    pub(crate) name: String,
+    token: Uuid,
+    lease: Duration,
+}
+
+impl Seat {
+    pub(crate) fn new(pool: PgPool, name: impl Into<String>, lease: Duration) -> Self {
+        Seat {
+            pool,
+            name: name.into(),
+            token: Uuid::new_v4(),
+            lease,
+        }
+    }
+
+    pub(crate) async fn release(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outlast_projection SET lease_token = NULL, lease_until = NULL \
+             WHERE name = $1 AND lease_token = $2",
+        )
+        .bind(&self.name)
+        .bind(self.token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn claim(&self) -> Result<Option<Position>, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO outlast_projection (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(&self.name)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "UPDATE outlast_projection \
+                SET lease_token = $2, lease_until = now() + make_interval(secs => $3), updated_at = now() \
+              WHERE name = $1 AND (lease_token = $2 OR lease_until IS NULL OR lease_until <= now()) \
+          RETURNING transaction_id, position",
+        )
+        .bind(&self.name)
+        .bind(self.token)
+        .bind(seconds(self.lease))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(Position::from_parts((
+                row.try_get("transaction_id")?,
+                row.try_get("position")?,
+            )))
+        })
+        .transpose()
+    }
+
+    pub(crate) async fn advance(
+        &self,
+        conn: &mut PgConnection,
+        from: Position,
+        to: Position,
+        applied: u32,
+    ) -> Result<bool, sqlx::Error> {
+        let moved = sqlx::query(
+            "UPDATE outlast_projection \
+                SET transaction_id = $5, position = $6, applied = applied + $8, \
+                    failed_event = NULL, last_error = NULL, failed_at = NULL, \
+                    lease_until = now() + make_interval(secs => $7), updated_at = now() \
+              WHERE name = $1 AND lease_token = $2 AND transaction_id = $3 AND position = $4",
+        )
+        .bind(&self.name)
+        .bind(self.token)
+        .bind(from.parts().0)
+        .bind(from.parts().1)
+        .bind(to.parts().0)
+        .bind(to.parts().1)
+        .bind(seconds(self.lease))
+        .bind(i64::from(applied))
+        .execute(conn)
+        .await?;
+        Ok(moved.rows_affected() == 1)
+    }
+
+    pub(crate) async fn stop(&self, event: &Recorded, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outlast_projection \
+                SET failures = failures + 1, failed_event = $3, last_error = $4, \
+                    failed_at = CASE WHEN failed_event = $3 THEN failed_at ELSE now() END, \
+                    updated_at = now() \
+              WHERE name = $1 AND lease_token = $2",
+        )
+        .bind(&self.name)
+        .bind(self.token)
+        .bind(event.id)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 impl<P: Projection> Runner<P> {
     /// A runner of the projection `name` on `pool`.
     pub fn new(pool: PgPool, name: impl Into<String>, projection: P, config: RunnerConfig) -> Self {
         Runner {
-            pool,
-            name: name.into(),
+            seat: Seat::new(pool, name, config.lease),
             projection,
             config,
-            token: Uuid::new_v4(),
             panics: Panics::default(),
             part: None,
         }
@@ -336,48 +433,13 @@ impl<P: Projection> Runner<P> {
         )
         .await;
         if let Err(error) = self.release().await {
-            tracing::warn!(projection = %self.name, %error, "the projection was not given up and waits for its lease to end");
+            tracing::warn!(projection = %self.seat.name, %error, "the projection was not given up and waits for its lease to end");
         }
     }
 
     /// Gives the projection up when this runner holds it.
     pub async fn release(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE outlast_projection SET lease_token = NULL, lease_until = NULL \
-             WHERE name = $1 AND lease_token = $2",
-        )
-        .bind(&self.name)
-        .bind(self.token)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn claim(&self) -> Result<Option<Position>, sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO outlast_projection (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
-        )
-        .bind(&self.name)
-        .execute(&self.pool)
-        .await?;
-        let row = sqlx::query(
-            "UPDATE outlast_projection \
-                SET lease_token = $2, lease_until = now() + make_interval(secs => $3), updated_at = now() \
-              WHERE name = $1 AND (lease_token = $2 OR lease_until IS NULL OR lease_until <= now()) \
-          RETURNING transaction_id, position",
-        )
-        .bind(&self.name)
-        .bind(self.token)
-        .bind(seconds(self.config.lease))
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(|row| {
-            Ok(Position::from_parts((
-                row.try_get("transaction_id")?,
-                row.try_get("position")?,
-            )))
-        })
-        .transpose()
+        self.seat.release().await
     }
 
     async fn apply(
@@ -395,57 +457,13 @@ impl<P: Projection> Runner<P> {
         }
     }
 
-    async fn advance(
-        &self,
-        conn: &mut PgConnection,
-        from: Position,
-        to: Position,
-        applied: u32,
-    ) -> Result<bool, sqlx::Error> {
-        let moved = sqlx::query(
-            "UPDATE outlast_projection \
-                SET transaction_id = $5, position = $6, applied = applied + $8, \
-                    failed_event = NULL, last_error = NULL, failed_at = NULL, \
-                    lease_until = now() + make_interval(secs => $7), updated_at = now() \
-              WHERE name = $1 AND lease_token = $2 AND transaction_id = $3 AND position = $4",
-        )
-        .bind(&self.name)
-        .bind(self.token)
-        .bind(from.parts().0)
-        .bind(from.parts().1)
-        .bind(to.parts().0)
-        .bind(to.parts().1)
-        .bind(seconds(self.config.lease))
-        .bind(i64::from(applied))
-        .execute(conn)
-        .await?;
-        Ok(moved.rows_affected() == 1)
-    }
-
-    async fn stop(&self, event: &Recorded, error: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE outlast_projection \
-                SET failures = failures + 1, failed_event = $3, last_error = $4, \
-                    failed_at = CASE WHEN failed_event = $3 THEN failed_at ELSE now() END, \
-                    updated_at = now() \
-              WHERE name = $1 AND lease_token = $2",
-        )
-        .bind(&self.name)
-        .bind(self.token)
-        .bind(event.id)
-        .bind(error)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     async fn unwritten(
         &self,
         event: &Recorded,
         error: sqlx::Error,
     ) -> Result<Option<Outcome>, sqlx::Error> {
-        tracing::warn!(projection = %self.name, event = %event.id, %error, "the projection stopped at an event whose transaction the database refused");
-        match self.stop(event, &error.to_string()).await {
+        tracing::warn!(projection = %self.seat.name, event = %event.id, %error, "the projection stopped at an event whose transaction the database refused");
+        match self.seat.stop(event, &error.to_string()).await {
             Ok(()) => Ok(Some(Outcome::Stopped { event: event.id })),
             Err(_) => Err(error),
         }
@@ -456,10 +474,10 @@ impl<P: Projection> Runner<P> {
     }
 
     async fn step(&self, outliving_panics: bool) -> Result<Option<Outcome>, sqlx::Error> {
-        let Some(at) = self.claim().await? else {
+        let Some(at) = self.seat.claim().await? else {
             return Ok(None);
         };
-        let page = read_all(&self.pool, at, self.config.batch).await?;
+        let page = read_all(&self.seat.pool, at, self.config.batch).await?;
         if self.config.together {
             self.all_at_once(at, &page, outliving_panics).await
         } else {
@@ -482,7 +500,7 @@ impl<P: Projection> Runner<P> {
             .cloned()
             .collect();
         let events = u32::try_from(taken.len()).unwrap_or(u32::MAX);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.seat.pool.begin().await?;
         if let Some(first) = taken.first() {
             let applied = if outliving_panics {
                 match self
@@ -498,13 +516,13 @@ impl<P: Projection> Runner<P> {
             };
             if let Err(error) = applied {
                 tx.rollback().await?;
-                tracing::warn!(projection = %self.name, event = %first.id, %error, "the projection stopped at a read its handler refused");
-                self.stop(first, &error.to_string()).await?;
+                tracing::warn!(projection = %self.seat.name, event = %first.id, %error, "the projection stopped at a read its handler refused");
+                self.seat.stop(first, &error.to_string()).await?;
                 return Ok(Some(Outcome::Stopped { event: first.id }));
             }
         }
         let stopped_at = taken.first().unwrap_or(last);
-        let moved = match self.advance(&mut tx, at, last.position, events).await {
+        let moved = match self.seat.advance(&mut tx, at, last.position, events).await {
             Ok(moved) => moved,
             Err(error) => {
                 drop(tx);
@@ -513,7 +531,7 @@ impl<P: Projection> Runner<P> {
         };
         if !moved {
             tx.rollback().await?;
-            tracing::warn!(projection = %self.name, "the projection was taken over while it applied a read");
+            tracing::warn!(projection = %self.seat.name, "the projection was taken over while it applied a read");
             return Ok(Some(Outcome::Fenced));
         }
         if let Err(error) = tx.commit().await {
@@ -536,14 +554,14 @@ impl<P: Projection> Runner<P> {
         };
         let mut applied = 0;
         for event in page.iter().filter(|event| self.takes(event)) {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.seat.pool.begin().await?;
             if let Err(error) = self.apply(&mut tx, event, outliving_panics).await {
                 tx.rollback().await?;
-                tracing::warn!(projection = %self.name, event = %event.id, %error, "the projection stopped at an event its handler refused");
-                self.stop(event, &error.to_string()).await?;
+                tracing::warn!(projection = %self.seat.name, event = %event.id, %error, "the projection stopped at an event its handler refused");
+                self.seat.stop(event, &error.to_string()).await?;
                 return Ok(Some(Outcome::Stopped { event: event.id }));
             }
-            let moved = match self.advance(&mut tx, at, event.position, 1).await {
+            let moved = match self.seat.advance(&mut tx, at, event.position, 1).await {
                 Ok(moved) => moved,
                 Err(error) => {
                     drop(tx);
@@ -552,7 +570,7 @@ impl<P: Projection> Runner<P> {
             };
             if !moved {
                 tx.rollback().await?;
-                tracing::warn!(projection = %self.name, "the projection was taken over while it applied an event");
+                tracing::warn!(projection = %self.seat.name, "the projection was taken over while it applied an event");
                 return Ok(Some(Outcome::Fenced));
             }
             if let Err(error) = tx.commit().await {
@@ -562,8 +580,8 @@ impl<P: Projection> Runner<P> {
             applied += 1;
         }
         if at != last.position {
-            let mut conn = self.pool.acquire().await?;
-            if !self.advance(&mut conn, at, last.position, 0).await? {
+            let mut conn = self.seat.pool.acquire().await?;
+            if !self.seat.advance(&mut conn, at, last.position, 0).await? {
                 return Ok(Some(Outcome::Fenced));
             }
             at = last.position;

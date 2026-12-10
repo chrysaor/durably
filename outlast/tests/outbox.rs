@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -128,6 +129,7 @@ fn config(lease: Duration) -> DispatcherConfig {
             first: Duration::from_secs(10),
             max: Duration::from_secs(60),
         },
+        concurrency: 1,
     }
 }
 
@@ -773,4 +775,367 @@ async fn a_message_that_a_dispatcher_is_sending_is_not_cancelled() {
     assert!(!cancelled);
     assert_eq!(sent, Some(Outcome::Delivered(a1)));
     assert_eq!(wire.payloads(), vec!["a1"]);
+}
+
+#[derive(Clone, Default)]
+struct Lanes {
+    takes: Duration,
+    sending: Arc<Mutex<HashMap<String, usize>>>,
+    most: Arc<AtomicUsize>,
+    most_of_a_key: Arc<AtomicUsize>,
+    refused: Arc<Mutex<HashSet<String>>>,
+    sent: Arc<Mutex<Vec<String>>>,
+}
+
+impl Lanes {
+    fn taking(takes: Duration) -> Lanes {
+        Lanes {
+            takes,
+            ..Lanes::default()
+        }
+    }
+
+    fn refusing(self, payload: &str) -> Lanes {
+        self.refused.lock().unwrap().insert(payload.to_owned());
+        self
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
+    }
+
+    fn most_of_a_key(&self) -> usize {
+        self.most_of_a_key.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for Lanes {
+    fn kinds(&self) -> Vec<String> {
+        vec!["note".to_owned()]
+    }
+
+    async fn send(&self, message: &Message) -> Result<(), BoxError> {
+        let payload: String = message.payload()?;
+        {
+            let mut sending = self.sending.lock().unwrap();
+            let of_key = sending.entry(message.key.clone()).or_default();
+            *of_key += 1;
+            self.most_of_a_key.fetch_max(*of_key, Ordering::SeqCst);
+            let all = sending.values().sum();
+            self.most.fetch_max(all, Ordering::SeqCst);
+        }
+        tokio::time::sleep(self.takes).await;
+        *self.sending.lock().unwrap().get_mut(&message.key).unwrap() -= 1;
+        if self.refused.lock().unwrap().contains(&payload) {
+            return Err("the broker refused".into());
+        }
+        self.sent.lock().unwrap().push(payload);
+        Ok(())
+    }
+}
+
+fn sending_at_once(concurrency: usize, poll_interval: Duration) -> DispatcherConfig {
+    DispatcherConfig {
+        poll_interval,
+        concurrency,
+        ..config(Duration::from_secs(30))
+    }
+}
+
+struct Running {
+    stop: tokio::sync::oneshot::Sender<()>,
+    ran: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    fn start<T: Transport + 'static>(dispatcher: Dispatcher<T>) -> Running {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let ran = tokio::spawn(async move {
+            dispatcher
+                .run(async {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        Running { stop, ran }
+    }
+
+    async fn shut_down(self) {
+        self.stop.send(()).unwrap();
+        within("the dispatcher to shut down", self.ran)
+            .await
+            .unwrap();
+    }
+}
+
+async fn publish_each(pool: &PgPool, keys: usize, of_each: usize) {
+    for n in 0..of_each {
+        for key in 0..keys {
+            publish(pool, &format!("key-{key}"), "note", &format!("{key}:{n}"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+fn assert_in_order_per_key(sent: &[String], keys: usize, of_each: usize) {
+    assert_eq!(sent.len(), keys * of_each);
+    for key in 0..keys {
+        let of_key: Vec<&String> = sent
+            .iter()
+            .filter(|p| p.starts_with(&format!("{key}:")))
+            .collect();
+        let expected: Vec<String> = (0..of_each).map(|n| format!("{key}:{n}")).collect();
+        assert_eq!(of_key, expected.iter().collect::<Vec<_>>());
+    }
+}
+
+async fn transactions_so_far(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_dispatcher_sends_as_many_messages_at_once_as_its_concurrency_and_one_of_a_key() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 6, 3).await;
+    let lanes = Lanes::taking(Duration::from_millis(30));
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(20)),
+    ));
+
+    eventually("every message to be sent", || async {
+        (lanes.sent().len() == 18).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+
+    assert_eq!(lanes.most(), 4);
+    assert_eq!(lanes.most_of_a_key(), 1);
+    assert_in_order_per_key(&lanes.sent(), 6, 3);
+    assert_eq!(left_in_outbox(&pool).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_dispatcher_writes_in_fewer_transactions_than_it_sends_messages() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 40, 1).await;
+    let lanes = Lanes::taking(Duration::from_millis(20));
+    let before = transactions_so_far(&pool).await;
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(8, Duration::from_millis(20)),
+    ));
+
+    eventually("every message to be sent", || async {
+        (lanes.sent().len() == 40).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+
+    let written = transactions_so_far(&pool).await - before;
+    assert_eq!(left_in_outbox(&pool).await, 0);
+    assert!(written < 20, "{written} transactions for 40 messages");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_is_woken_looks_for_messages_without_waiting_for_its_poll_interval() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish(&pool, "wallet-1", "note", "0:0").await.unwrap();
+    let lanes = Lanes::taking(Duration::ZERO);
+    let dispatcher = Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(2, Duration::from_secs(3600)),
+    );
+    let wake = dispatcher.wake();
+    let running = Running::start(dispatcher);
+    eventually("the first message to be sent and deleted", || async {
+        (left_in_outbox(&pool).await == 0).then_some(())
+    })
+    .await;
+
+    publish(&pool, "wallet-1", "note", "0:1").await.unwrap();
+    wake.wake();
+
+    eventually("the woken dispatcher to send the message", || async {
+        (lanes.sent().len() == 2).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+    assert_eq!(left_in_outbox(&pool).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_fails_among_others_is_retried_and_holds_back_only_its_key() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 4, 2).await;
+    let lanes = Lanes::taking(Duration::from_millis(10)).refusing("0:0");
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(20)),
+    ));
+
+    eventually("the messages of the other keys to be sent", || async {
+        (lanes.sent().len() == 6).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+
+    let mut sent = lanes.sent();
+    sent.sort();
+    assert_eq!(sent, vec!["1:0", "1:1", "2:0", "2:1", "3:0", "3:1"]);
+    assert_eq!(left_in_outbox(&pool).await, 2);
+    let (attempts, released, retry_in, error) = retry_of(&pool, "0:0").await.unwrap();
+    assert_eq!((attempts, released), (1, true));
+    assert!(retry_in > 5.0 && retry_in <= 10.0, "retry in {retry_in}");
+    assert_eq!(error.as_deref(), Some("the broker refused"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_is_shut_down_finishes_the_sends_it_started_and_deletes_them() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 2, 2).await;
+    let lanes = Lanes::taking(Duration::from_millis(500));
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(2, Duration::from_millis(20)),
+    ));
+    eventually("two messages to be on their way", || async {
+        (lanes.most() == 2).then_some(())
+    })
+    .await;
+
+    running.shut_down().await;
+
+    let mut sent = lanes.sent();
+    sent.sort();
+    assert_eq!(sent, vec!["0:0", "1:0"]);
+    assert_eq!(left_in_outbox(&pool).await, 2);
+    let leased: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outlast_outbox WHERE lease_until > now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(leased, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_dispatchers_that_share_an_outbox_send_each_message_once_and_in_order_per_key() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 10, 6).await;
+    let lanes = Lanes::taking(Duration::from_millis(5));
+    let mut running = Vec::new();
+    for _ in 0..3 {
+        running.push(Running::start(Dispatcher::new(
+            db.pool().await,
+            lanes.clone(),
+            sending_at_once(4, Duration::from_millis(20)),
+        )));
+    }
+
+    eventually("every message to be sent", || async {
+        (lanes.sent().len() >= 60).then_some(())
+    })
+    .await;
+    for dispatcher in running {
+        dispatcher.shut_down().await;
+    }
+
+    assert_eq!(lanes.most_of_a_key(), 1);
+    assert_in_order_per_key(&lanes.sent(), 10, 6);
+    assert_eq!(left_in_outbox(&pool).await, 0);
+}
+
+async fn rows_read_without_an_index(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(seq_tup_read, 0) FROM pg_stat_user_tables \
+         WHERE relname = 'outlast_outbox'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_started_on_an_empty_outbox_does_not_read_all_of_one_that_grew() {
+    let db = database().await;
+    let pool = db.pool().await;
+    sqlx::query("ANALYZE outlast_outbox")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lanes = Lanes::taking(Duration::ZERO);
+    let sending = db.pool().await;
+    let dispatcher = Dispatcher::new(
+        sending.clone(),
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(5)),
+    );
+    for _ in 0..8 {
+        assert_eq!(dispatcher.run_once().await.unwrap(), None);
+    }
+    let running = Running::start(dispatcher);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sqlx::query(
+        "INSERT INTO outlast_outbox (message_id, key, kind, payload) \
+         SELECT gen_random_uuid(), 'key-' || n, 'note', to_jsonb(n || ':0') \
+         FROM generate_series(1, 5000) n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    eventually("some messages to be sent", || async {
+        (lanes.sent().len() >= 40).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+    sending.close().await;
+
+    let read = eventually("the statistics of the dispatcher", || async {
+        Some(rows_read_without_an_index(&pool).await)
+    })
+    .await;
+    assert_eq!(read, 0, "rows of the outbox were read without an index");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_never_runs_out_of_messages_still_shuts_down() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 400, 5).await;
+    let lanes = Lanes::taking(Duration::ZERO);
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(20)),
+    ));
+    eventually("some messages to be sent", || async {
+        (lanes.sent().len() >= 20).then_some(())
+    })
+    .await;
+
+    running.shut_down().await;
+
+    let left = left_in_outbox(&pool).await;
+    assert!(left > 0, "the dispatcher sent everything before it stopped");
+    assert_eq!(left as usize + lanes.sent().len(), 2000);
 }

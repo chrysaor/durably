@@ -1,6 +1,6 @@
 //! The error type a handler returns and the growing delay between retries,
 //! shared by the modules of this crate, and the polling loop that drives the
-//! outbox dispatcher and the deadline worker.
+//! deadline worker and the projection runner.
 
 use std::time::Duration;
 
@@ -8,7 +8,10 @@ use std::time::Duration;
 mod run;
 
 #[cfg(any(feature = "outbox", feature = "deadline", feature = "projection"))]
-pub use self::run::{Panicked, Panics, run_until};
+pub use self::run::{Panicked, Panics};
+
+#[cfg(any(feature = "deadline", feature = "projection"))]
+pub use self::run::run_until;
 
 /// The error a handler or a transport returns when it fails.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

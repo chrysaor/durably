@@ -46,7 +46,7 @@ No module moves work it gave up on to another table.
 ## No upper bound on a delay
 
 - At least once means that a message is tried until it is sent, not that it is sent soon. A retry waits `Backoff::first`, doubled after each failed attempt, up to `Backoff::max`.
-- A worker with nothing to do asks the database again after its poll interval, 500 milliseconds for a dispatcher and 1 second for a deadline worker when you change nothing. Nothing wakes a worker when a row is written.
+- A worker with nothing to do asks the database again after its poll interval, 500 milliseconds for a dispatcher and 1 second for a deadline worker when you change nothing. Nothing wakes a deadline worker when a row is written. A dispatcher is woken by its `Wake`, which the code that published calls after its commit, and only in the process that holds that dispatcher: a dispatcher of another process finds the message at its next poll.
 - A deadline runs at its due time or later, never before. How much later depends on the poll interval, on the number of workers and on the deadlines before it.
 - A row whose worker died waits until its lease ends, 60 seconds when you change nothing.
 - A step of a worker that fails, such as a query against a database that is down, is tried again after the poll interval, without a growing delay.
@@ -61,7 +61,7 @@ No module moves work it gave up on to another table.
 
 ## The worker loop
 
-- A worker takes one row at a time. `Dispatcher::run` and `DeadlineWorker::run` do the next send or handler only when the one before returned. To do more at once, run more workers.
+- A deadline worker takes one row at a time. `DeadlineWorker::run` does the next handler only when the one before returned. To do more at once, run more workers. `Dispatcher::run` sends as many messages at once as `DispatcherConfig::concurrency` says, 1 when you change nothing, all on the task that called it.
 - `run` does not stop a step in the middle. A send or a handler that hangs keeps its worker from doing anything else and from seeing the shutdown.
 - `run` outlives a panic only in a process that unwinds. A process built with `panic = "abort"` ends at the first panic, and its rows wait for their leases and for another process.
 - `run` catches a panic of a transport or a handler and retries the row. It does not repair what the panic left behind: a lock that the transport or the handler holds in its own fields stays poisoned, and a value it changed halfway stays that way, for the next send or run.
@@ -99,7 +99,7 @@ The throughput of outlast is not measured. No load test has run against it.
 
 What the source says before any measurement:
 
-- A claim takes one row. A dispatcher commits twice for each message it delivers, once to take it and once to delete it, and waits for the send between the two.
+- `Dispatcher::run_once` takes one row and commits twice for the message it delivers, once to take it and once to delete it. `Dispatcher::run` deletes what it sent, stores the retries and takes the next messages in one transaction, so the more it sends at once the fewer commits a message costs, and one commit for each message is the most. A message that was sent stays in the outbox until that transaction commits. A dispatcher that dies before it has sent the message again after the lease.
 - A deadline worker commits twice for each deadline, once to take it and once for the handler with the delete.
 - A step of a saga is one transaction of yours that writes the inbox record, the row of the instance, a row of the outbox for each command and the deadline.
 - A worker with nothing to do sends one query for each poll interval.

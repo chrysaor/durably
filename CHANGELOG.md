@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Changed
+
+- `outbox::Dispatcher::run` sends several messages at the same time, as many as the new field `DispatcherConfig::concurrency` says and never two of one key. It deletes what it sent, stores the retries and takes the next messages in one transaction. It took one message, sent it and deleted it, with two commits for each. A message that was sent now stays in the outbox until that transaction commits, and a send that fails gives its lease back there, not in a statement of its own. `run_once` is as it was.
+- `DispatcherConfig` has the field `concurrency`, 1 in `DispatcherConfig::default()`. Code that names every field of the struct adds it.
+- The feature `outbox` brings `futures-util`.
+
+### Fixed
+
+- A dispatcher takes, deletes and retries messages through the indexes of `outlast_outbox` whatever the statistics of the table say. When PostgreSQL had analyzed the table while it was empty, the claim read the whole table, sorted it and took one message, so every claim cost more the longer the outbox was, and an outbox that had fallen behind did not catch up. The statements of a dispatcher now run in a transaction that turns off sequential scans, bitmap scans, sorts, hash joins and merge joins for itself.
+- `Dispatcher::run` sees its shutdown also while it never runs out of messages.
+
+### Added
+
+- `outbox::Wake`, from `Dispatcher::wake`: call `wake` after a commit that published, and the dispatcher of this process looks for messages without waiting for its poll interval.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed
@@ -37,7 +54,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The example `trip`, a saga with two steps and a compensation.
 - `GUARANTEES.md` and `LIMITS.md`, which say what durably guarantees, with the test for each guarantee, and where it stops.
 
-[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/chrysaor/outlast/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/chrysaor/outlast/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/chrysaor/outlast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/chrysaor/outlast/releases/tag/v0.1.0

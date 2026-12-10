@@ -1,7 +1,7 @@
 [package]
 name = "outlast-testkit"
 description = "PostgreSQL in a container for the outlast integration tests."
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"

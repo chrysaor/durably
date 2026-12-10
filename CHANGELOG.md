@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `DispatcherConfig` has the field `concurrency`, 1 in `DispatcherConfig::default()`. Code that names every field of the struct adds it.
 - The feature `outbox` brings `futures-util`.
 
+### Fixed
+
+- A dispatcher takes, deletes and retries messages through the indexes of `outlast_outbox` whatever the statistics of the table say. When PostgreSQL had analyzed the table while it was empty, the claim read the whole table, sorted it and took one message, so every claim cost more the longer the outbox was, and an outbox that had fallen behind did not catch up. The statements of a dispatcher now run in a transaction that turns off sequential scans, bitmap scans, sorts, hash joins and merge joins for itself.
+- `Dispatcher::run` sees its shutdown also while it never runs out of messages.
+
 ### Added
 
 - `outbox::Wake`, from `Dispatcher::wake`: call `wake` after a commit that published, and the dispatcher of this process looks for messages without waiting for its poll interval.

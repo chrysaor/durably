@@ -318,6 +318,16 @@ struct Claim {
     lease_token: Uuid,
 }
 
+const BY_INDEX: &str = "SELECT set_config('enable_seqscan', 'off', true), \
+                               set_config('enable_bitmapscan', 'off', true), \
+                               set_config('enable_sort', 'off', true), \
+                               set_config('enable_hashjoin', 'off', true), \
+                               set_config('enable_mergejoin', 'off', true)";
+
+async fn by_index(tx: &mut sqlx::PgTransaction<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(BY_INDEX).execute(&mut **tx).await.map(|_| ())
+}
+
 struct Finished {
     row: i64,
     lease_token: Uuid,
@@ -372,7 +382,11 @@ impl<T: Transport> Dispatcher<T> {
 
     async fn step(&self, outliving_panics: bool) -> Result<Option<Outcome>, sqlx::Error> {
         failpoint!(self, BEFORE_CLAIM);
-        let Some(claim) = self.claim(&self.pool, 1).await?.pop() else {
+        let mut tx = self.pool.begin().await?;
+        by_index(&mut tx).await?;
+        let claim = self.claim(&mut *tx, 1).await?.pop();
+        tx.commit().await?;
+        let Some(claim) = claim else {
             return Ok(None);
         };
         failpoint!(self, BEFORE_SEND);
@@ -452,6 +466,9 @@ impl<T: Transport> Dispatcher<T> {
                     () = tokio::time::sleep(self.config.poll_interval) => {}
                 }
             }
+            if !stopping && shutdown.as_mut().now_or_never().is_some() {
+                stopping = true;
+            }
             while let Some(Some(done)) = sending.next().now_or_never() {
                 finished.extend(done);
             }
@@ -527,12 +544,10 @@ impl<T: Transport> Dispatcher<T> {
             return Ok(Vec::new());
         }
         failpoint!(self, BEFORE_CLAIM);
-        if finished.is_empty() {
-            return self.claim(&self.pool, free).await;
-        }
         let (failed, sent): (Vec<&Finished>, Vec<&Finished>) =
             finished.iter().partition(|done| done.retry.is_some());
         let mut tx = self.pool.begin().await?;
+        by_index(&mut tx).await?;
         let mut stored = 0;
         if !sent.is_empty() {
             stored += sqlx::query(

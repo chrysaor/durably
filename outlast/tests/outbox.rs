@@ -1063,3 +1063,79 @@ async fn running_dispatchers_that_share_an_outbox_send_each_message_once_and_in_
     assert_in_order_per_key(&lanes.sent(), 10, 6);
     assert_eq!(left_in_outbox(&pool).await, 0);
 }
+
+async fn rows_read_without_an_index(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(seq_tup_read, 0) FROM pg_stat_user_tables \
+         WHERE relname = 'outlast_outbox'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_started_on_an_empty_outbox_does_not_read_all_of_one_that_grew() {
+    let db = database().await;
+    let pool = db.pool().await;
+    sqlx::query("ANALYZE outlast_outbox")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lanes = Lanes::taking(Duration::ZERO);
+    let sending = db.pool().await;
+    let dispatcher = Dispatcher::new(
+        sending.clone(),
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(5)),
+    );
+    for _ in 0..8 {
+        assert_eq!(dispatcher.run_once().await.unwrap(), None);
+    }
+    let running = Running::start(dispatcher);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sqlx::query(
+        "INSERT INTO outlast_outbox (message_id, key, kind, payload) \
+         SELECT gen_random_uuid(), 'key-' || n, 'note', to_jsonb(n || ':0') \
+         FROM generate_series(1, 5000) n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    eventually("some messages to be sent", || async {
+        (lanes.sent().len() >= 40).then_some(())
+    })
+    .await;
+    running.shut_down().await;
+    sending.close().await;
+
+    let read = eventually("the statistics of the dispatcher", || async {
+        Some(rows_read_without_an_index(&pool).await)
+    })
+    .await;
+    assert_eq!(read, 0, "rows of the outbox were read without an index");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatcher_that_never_runs_out_of_messages_still_shuts_down() {
+    let db = database().await;
+    let pool = db.pool().await;
+    publish_each(&pool, 400, 5).await;
+    let lanes = Lanes::taking(Duration::ZERO);
+    let running = Running::start(Dispatcher::new(
+        db.pool().await,
+        lanes.clone(),
+        sending_at_once(4, Duration::from_millis(20)),
+    ));
+    eventually("some messages to be sent", || async {
+        (lanes.sent().len() >= 20).then_some(())
+    })
+    .await;
+
+    running.shut_down().await;
+
+    let left = left_in_outbox(&pool).await;
+    assert!(left > 0, "the dispatcher sent everything before it stopped");
+    assert_eq!(left as usize + lanes.sent().len(), 2000);
+}

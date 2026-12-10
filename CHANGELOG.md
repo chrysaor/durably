@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Added
 
 - `outlast::relay`, with the feature `projection`: a `Runner` that follows `read_all` for a named relay and gives each read to your `Relay`, which delivers it to something outside the database. The runner reads, gives its connection back, delivers without one, and takes a connection again to move the position, on the condition that it still holds the lease and the position is where it read from. A `Relay` that delivered a part of a read says how many events with `Undelivered::after`, and a delivery that does not end within `RunnerConfig::deliver_within` is dropped. It delivers at least once: a handler of a projection that waited for a broker held a connection of the pool for as long as the broker took to answer.
@@ -69,7 +71,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The example `trip`, a saga with two steps and a compensation.
 - `GUARANTEES.md` and `LIMITS.md`, which say what durably guarantees, with the test for each guarantee, and where it stops.
 
-[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/chrysaor/outlast/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/chrysaor/outlast/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/chrysaor/outlast/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/chrysaor/outlast/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/chrysaor/outlast/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/chrysaor/outlast/compare/v0.1.0...v0.2.0

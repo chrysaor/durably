@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+### Added
+
+- `projection::Part` and `Runner::of_part`: a projection split into parts, each with a position and a lease of its own. Every stream belongs to one part by a hash of its kind and id, so the events of a stream reach one runner in order while the parts run at the same time, in one process or in several. A part passes the events of the other parts without a transaction for each.
+- `RunnerConfig::together` and `Projection::apply_all`: the events of one read are applied in one transaction, one commit for a read in place of one for each event. An event the handler refuses rolls the read back and stops the projection at the first event of that read.
+
+### Changed
+
+- `RunnerConfig` has the field `together`, false in `RunnerConfig::default()`. Code that names every field of the struct adds it.
+
 ## [0.3.0] - 2026-12-10
 
 ### Changed

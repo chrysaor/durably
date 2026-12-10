@@ -14,7 +14,8 @@ A runner that follows `read_all` of the events module for a named projection: yo
 ## What it does not guarantee
 
 - It delivers an event to the handler at least once. The effect is exactly once only for what the handler writes on the connection it was given. A handler that writes to another database or calls another service must tolerate the same event twice.
-- One runner applies the events of one projection, one event in one transaction. It is bounded by one process and one connection.
+- One runner applies the events of one projection or of one part of it, on one connection. It applies one event in one transaction unless you set `together`.
+- The parts of a projection do not apply the events of different streams in the order of `read_all`. A read model whose row depends on the events of two streams must not be split.
 - It does not rebuild a read model in place and does not migrate one. See below.
 - A runner that took over does not interrupt a handler of the runner before it that is still at work. Where both write the same row, it waits for that transaction to end, which then rolls back. Set a statement timeout or a lock timeout on the connections when a handler can hang.
 - A projection is behind the events by the time `read_all` holds back, the poll interval and the time its handler takes. A transaction that stays open in the database server holds it back.
@@ -53,6 +54,43 @@ let runner = Runner::new(pool, "pages-of-each-book-v1", PagesOfEachBook, RunnerC
 runner.run(shutdown).await;
 # }
 ```
+
+## Apply the events of a read together
+
+Set `RunnerConfig::together`, and the runner applies the events of one read, at most `batch`, in one transaction and moves the position once. It calls `Projection::apply_all`, which calls `apply` for each event unless you write it. Write it when the work is cheaper for many events at once.
+
+An event the handler refuses rolls back every event of that read, and the projection stops at the first of them. `failed_event` then names the first event of the read, not the one that was refused. The error says which.
+
+## Split a projection into parts
+
+```rust,no_run
+# use outlast::events::Recorded;
+# use outlast::projection::{BoxError, Part, Projection, Runner, RunnerConfig};
+# use sqlx::PgConnection;
+# #[derive(Clone)]
+# struct PagesOfEachBook;
+# impl Projection for PagesOfEachBook {
+#     async fn apply(&self, _: &mut PgConnection, _: &Recorded) -> Result<(), BoxError> { Ok(()) }
+# }
+# async fn example(pool: sqlx::PgPool) {
+for part in Part::every(4) {
+    let runner = Runner::of_part(
+        pool.clone(),
+        "pages-of-each-book-v1",
+        part,
+        PagesOfEachBook,
+        RunnerConfig::default(),
+    );
+    tokio::spawn(async move { runner.run(std::future::pending()).await });
+}
+# }
+```
+
+Every stream belongs to one part, by a hash of its kind and id that never changes. The events of one stream reach one runner in order, and the parts run at the same time. Run a runner for every part in every process: a part is held by one of them, by its own lease, and another takes it over when that one stops.
+
+Each part keeps its position under `Part::name_of`, such as `pages-of-each-book-v1/2-of-4`. Pass that name to `status` and `remove`. The number of parts is in the name, so a projection with another number of parts starts at the first event. Change it as you rebuild a read model.
+
+Each part reads every event and applies its own. It moves past the events of the other parts in the transaction of the next event it applies, or in one statement at the end of the read.
 
 ## Rebuild a read model
 

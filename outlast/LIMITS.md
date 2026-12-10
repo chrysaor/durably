@@ -94,7 +94,9 @@ No module moves work it gave up on to another table.
 
 ## Throughput
 
-- A projection is applied by one runner, one event in one transaction, so it is bounded by one process and one connection.
+- A projection, or one part of it, is applied by one runner on one connection, one event in one transaction unless `RunnerConfig::together` is set. Parts run at the same time, and each of them reads every event to find its own.
+- The number of parts is fixed in the name of each part. A projection with another number of parts starts at the first event.
+- The events of two streams in two parts are not applied in the order of `read_all`. Only the events of one stream are.
 The throughput of outlast is not measured. No load test has run against it.
 
 What the source says before any measurement:

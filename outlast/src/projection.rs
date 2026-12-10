@@ -7,7 +7,7 @@ use std::time::Duration;
 use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
-use crate::events::{Position, Recorded, read_all};
+use crate::events::{Position, Recorded, Stream, read_all};
 pub use crate::worker::{BoxError, Panicked, Panics};
 
 /// The SQL that creates the table of this module, oldest first. Apply each
@@ -37,6 +37,75 @@ pub trait Projection: Send + Sync {
         conn: &mut PgConnection,
         event: &Recorded,
     ) -> impl Future<Output = Result<(), BoxError>> + Send;
+
+    /// Applies the events of one read in `conn`, one transaction for all of
+    /// them, when [`RunnerConfig::together`] is set. Unless you write it, it
+    /// calls [`Projection::apply`] for each event in order.
+    ///
+    /// Write it when the work is cheaper for many events at once, such as
+    /// one statement for all rows or one flush of a producer. An error
+    /// rolls every event of the read back and stops the projection at the
+    /// first of them.
+    fn apply_all(
+        &self,
+        conn: &mut PgConnection,
+        events: &[Recorded],
+    ) -> impl Future<Output = Result<(), BoxError>> + Send {
+        async move {
+            for event in events {
+                self.apply(conn, event).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// One of the parts a projection is split into. Every stream belongs to one
+/// part, by a hash of its kind and id that never changes, so the events of
+/// a stream reach one runner, in order, while the parts run at the same
+/// time, in one process or in several.
+///
+/// The number of parts is part of the name of each part. A projection with
+/// another number of parts is another projection and starts at the first
+/// event: rebuild the read model for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Part {
+    index: u32,
+    of: u32,
+}
+
+impl Part {
+    /// The parts of a projection split into `of`, none when `of` is 0. Run
+    /// one [`Runner`] for each of them in every process.
+    pub fn every(of: u32) -> Vec<Part> {
+        (0..of).map(|index| Part { index, of }).collect()
+    }
+
+    /// The name under which the part of the projection `name` keeps its
+    /// position, for [`status`] and [`remove`].
+    pub fn name_of(&self, name: &str) -> String {
+        format!("{name}/{}-of-{}", self.index, self.of)
+    }
+
+    /// Whether the events of `stream` belong to this part.
+    pub fn holds(&self, stream: &Stream) -> bool {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in stream
+            .kind
+            .bytes()
+            .chain(std::iter::once(0))
+            .chain(stream.id.bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        hash ^= hash >> 33;
+        hash % u64::from(self.of) == u64::from(self.index)
+    }
 }
 
 /// How a [`Runner`] holds its projection and reads.
@@ -51,6 +120,11 @@ pub struct RunnerConfig {
     pub poll_interval: Duration,
     /// The most events one read takes.
     pub batch: u32,
+    /// Whether the events of one read are applied in one transaction, by
+    /// [`Projection::apply_all`], in place of a transaction for each. It
+    /// costs one commit for a read, and an event the handler refuses rolls
+    /// back the events read with it.
+    pub together: bool,
 }
 
 impl Default for RunnerConfig {
@@ -59,6 +133,7 @@ impl Default for RunnerConfig {
             lease: Duration::from_secs(30),
             poll_interval: Duration::from_secs(1),
             batch: 100,
+            together: false,
         }
     }
 }
@@ -196,6 +271,7 @@ pub struct Runner<P> {
     config: RunnerConfig,
     token: Uuid,
     panics: Panics,
+    part: Option<Part>,
 }
 
 impl<P: Projection> Runner<P> {
@@ -208,6 +284,23 @@ impl<P: Projection> Runner<P> {
             config,
             token: Uuid::new_v4(),
             panics: Panics::default(),
+            part: None,
+        }
+    }
+
+    /// A runner of one part of the projection `name` on `pool`. It keeps
+    /// its position under [`Part::name_of`], reads every event and applies
+    /// those of the streams its part holds.
+    pub fn of_part(
+        pool: PgPool,
+        name: &str,
+        part: Part,
+        projection: P,
+        config: RunnerConfig,
+    ) -> Self {
+        Runner {
+            part: Some(part),
+            ..Runner::new(pool, part.name_of(name), projection, config)
         }
     }
 
@@ -307,10 +400,11 @@ impl<P: Projection> Runner<P> {
         conn: &mut PgConnection,
         from: Position,
         to: Position,
+        applied: u32,
     ) -> Result<bool, sqlx::Error> {
         let moved = sqlx::query(
             "UPDATE outlast_projection \
-                SET transaction_id = $5, position = $6, applied = applied + 1, \
+                SET transaction_id = $5, position = $6, applied = applied + $8, \
                     failed_event = NULL, last_error = NULL, failed_at = NULL, \
                     lease_until = now() + make_interval(secs => $7), updated_at = now() \
               WHERE name = $1 AND lease_token = $2 AND transaction_id = $3 AND position = $4",
@@ -322,6 +416,7 @@ impl<P: Projection> Runner<P> {
         .bind(to.parts().0)
         .bind(to.parts().1)
         .bind(seconds(self.config.lease))
+        .bind(i64::from(applied))
         .execute(conn)
         .await?;
         Ok(moved.rows_affected() == 1)
@@ -356,13 +451,91 @@ impl<P: Projection> Runner<P> {
         }
     }
 
+    fn takes(&self, event: &Recorded) -> bool {
+        self.part.is_none_or(|part| part.holds(&event.stream))
+    }
+
     async fn step(&self, outliving_panics: bool) -> Result<Option<Outcome>, sqlx::Error> {
-        let Some(mut at) = self.claim().await? else {
+        let Some(at) = self.claim().await? else {
             return Ok(None);
         };
         let page = read_all(&self.pool, at, self.config.batch).await?;
+        if self.config.together {
+            self.all_at_once(at, &page, outliving_panics).await
+        } else {
+            self.one_by_one(at, &page, outliving_panics).await
+        }
+    }
+
+    async fn all_at_once(
+        &self,
+        at: Position,
+        page: &[Recorded],
+        outliving_panics: bool,
+    ) -> Result<Option<Outcome>, sqlx::Error> {
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        let taken: Vec<Recorded> = page
+            .iter()
+            .filter(|event| self.takes(event))
+            .cloned()
+            .collect();
+        let events = u32::try_from(taken.len()).unwrap_or(u32::MAX);
+        let mut tx = self.pool.begin().await?;
+        if let Some(first) = taken.first() {
+            let applied = if outliving_panics {
+                match self
+                    .panics
+                    .caught(self.projection.apply_all(&mut tx, &taken))
+                    .await
+                {
+                    Ok(applied) => applied,
+                    Err(panicked) => Err(panicked.into()),
+                }
+            } else {
+                self.projection.apply_all(&mut tx, &taken).await
+            };
+            if let Err(error) = applied {
+                tx.rollback().await?;
+                tracing::warn!(projection = %self.name, event = %first.id, %error, "the projection stopped at a read its handler refused");
+                self.stop(first, &error.to_string()).await?;
+                return Ok(Some(Outcome::Stopped { event: first.id }));
+            }
+        }
+        let stopped_at = taken.first().unwrap_or(last);
+        let moved = match self.advance(&mut tx, at, last.position, events).await {
+            Ok(moved) => moved,
+            Err(error) => {
+                drop(tx);
+                return self.unwritten(stopped_at, error).await;
+            }
+        };
+        if !moved {
+            tx.rollback().await?;
+            tracing::warn!(projection = %self.name, "the projection was taken over while it applied a read");
+            return Ok(Some(Outcome::Fenced));
+        }
+        if let Err(error) = tx.commit().await {
+            return self.unwritten(stopped_at, error).await;
+        }
+        Ok(Some(Outcome::Applied {
+            events,
+            position: last.position,
+        }))
+    }
+
+    async fn one_by_one(
+        &self,
+        mut at: Position,
+        page: &[Recorded],
+        outliving_panics: bool,
+    ) -> Result<Option<Outcome>, sqlx::Error> {
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
         let mut applied = 0;
-        for event in &page {
+        for event in page.iter().filter(|event| self.takes(event)) {
             let mut tx = self.pool.begin().await?;
             if let Err(error) = self.apply(&mut tx, event, outliving_panics).await {
                 tx.rollback().await?;
@@ -370,7 +543,7 @@ impl<P: Projection> Runner<P> {
                 self.stop(event, &error.to_string()).await?;
                 return Ok(Some(Outcome::Stopped { event: event.id }));
             }
-            let moved = match self.advance(&mut tx, at, event.position).await {
+            let moved = match self.advance(&mut tx, at, event.position, 1).await {
                 Ok(moved) => moved,
                 Err(error) => {
                     drop(tx);
@@ -388,7 +561,14 @@ impl<P: Projection> Runner<P> {
             at = event.position;
             applied += 1;
         }
-        Ok((applied > 0).then_some(Outcome::Applied {
+        if at != last.position {
+            let mut conn = self.pool.acquire().await?;
+            if !self.advance(&mut conn, at, last.position, 0).await? {
+                return Ok(Some(Outcome::Fenced));
+            }
+            at = last.position;
+        }
+        Ok(Some(Outcome::Applied {
             events: applied,
             position: at,
         }))

@@ -1,7 +1,7 @@
 [package]
 name = "outlast"
 description = "Outbox, inbox, deadlines and sagas on PostgreSQL, for services that run as several processes that can stop at any time."
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

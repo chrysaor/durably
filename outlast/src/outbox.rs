@@ -2,9 +2,12 @@
 #![warn(missing_docs)]
 
 use std::future::Future;
+use std::pin::pin;
 use std::time::Duration;
 
 pub use crate::worker::{Backoff, BoxError, Panicked, Panics};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -242,6 +245,9 @@ pub struct DispatcherConfig {
     pub poll_interval: Duration,
     /// The delay before each retry. A message is retried until it is sent.
     pub backoff: Backoff,
+    /// How many messages [`Dispatcher::run`] sends at the same time, each of
+    /// another key. 0 counts as 1.
+    pub concurrency: usize,
 }
 
 impl Default for DispatcherConfig {
@@ -253,7 +259,22 @@ impl Default for DispatcherConfig {
                 first: Duration::from_secs(1),
                 max: Duration::from_secs(60),
             },
+            concurrency: 1,
         }
+    }
+}
+
+/// Tells a [`Dispatcher`] that runs in this process to look for messages
+/// now, without waiting for its poll interval. Every clone tells the same
+/// dispatcher.
+#[derive(Clone, Debug)]
+pub struct Wake(std::sync::Arc<tokio::sync::Notify>);
+
+impl Wake {
+    /// Call it after the transaction that published has committed. Telling
+    /// a dispatcher that is busy, or telling it twice, costs nothing.
+    pub fn wake(&self) {
+        self.0.notify_one();
     }
 }
 
@@ -286,6 +307,7 @@ pub struct Dispatcher<T> {
     kinds: Vec<String>,
     config: DispatcherConfig,
     panics: Panics,
+    wake: Wake,
     #[cfg(feature = "failpoints")]
     failpoints: std::sync::Arc<failpoints::FailPointRegistry>,
 }
@@ -294,6 +316,12 @@ struct Claim {
     row: i64,
     message: Message,
     lease_token: Uuid,
+}
+
+struct Finished {
+    row: i64,
+    lease_token: Uuid,
+    retry: Option<(f64, String)>,
 }
 
 impl<T: Transport> Dispatcher<T> {
@@ -306,6 +334,7 @@ impl<T: Transport> Dispatcher<T> {
             kinds,
             config,
             panics: Panics::default(),
+            wake: Wake(Default::default()),
             #[cfg(feature = "failpoints")]
             failpoints: Default::default(),
         }
@@ -315,6 +344,12 @@ impl<T: Transport> Dispatcher<T> {
     /// dispatcher moves into its task, and serve its count as a metric.
     pub fn panics(&self) -> Panics {
         self.panics.clone()
+    }
+
+    /// The handle that tells this dispatcher to look for messages now. Take
+    /// it before the dispatcher moves into its task.
+    pub fn wake(&self) -> Wake {
+        self.wake.clone()
     }
 
     /// Stops this dispatcher where `registry` says, at the places that
@@ -337,7 +372,7 @@ impl<T: Transport> Dispatcher<T> {
 
     async fn step(&self, outliving_panics: bool) -> Result<Option<Outcome>, sqlx::Error> {
         failpoint!(self, BEFORE_CLAIM);
-        let Some(claim) = self.claim().await? else {
+        let Some(claim) = self.claim(&self.pool, 1).await?.pop() else {
             return Ok(None);
         };
         failpoint!(self, BEFORE_SEND);
@@ -385,17 +420,179 @@ impl<T: Transport> Dispatcher<T> {
         })))
     }
 
-    /// Sends messages until `shutdown` completes.
+    /// Sends messages until `shutdown` completes, as many at the same time
+    /// as [`DispatcherConfig::concurrency`] says and never two of one key.
+    ///
+    /// The messages that were sent are deleted, the ones that failed get
+    /// their retry and the next ones are taken in one transaction, so a
+    /// dispatcher that sends many messages writes far fewer transactions
+    /// than messages. A message that was sent stays in the outbox until that
+    /// transaction commits, and the next message of its key waits for it.
     ///
     /// A transport that panics is counted in [`Dispatcher::panics`], and its
     /// message is retried as if the send had returned an error. A panic
-    /// anywhere else in a step is counted too, and the message it had taken
-    /// waits for its lease to end. Either way the dispatcher goes on.
+    /// anywhere else is counted too, and the messages it had taken wait for
+    /// their lease to end. Either way the dispatcher goes on. A send that
+    /// has started always finishes, and its result is stored, before `run`
+    /// returns.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
-        crate::worker::run_until(self.config.poll_interval, shutdown, &self.panics, || {
-            self.step(true)
+        let concurrency = self.config.concurrency.max(1);
+        let mut shutdown = pin!(shutdown);
+        let mut sending = FuturesUnordered::new();
+        let mut finished: Vec<Finished> = Vec::new();
+        let mut stopping = false;
+        let mut waits = false;
+        loop {
+            if waits {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown, if !stopping => stopping = true,
+                    Some(done) = sending.next() => finished.extend(done),
+                    () = self.wake.0.notified(), if !stopping => {}
+                    () = tokio::time::sleep(self.config.poll_interval) => {}
+                }
+            }
+            while let Some(Some(done)) = sending.next().now_or_never() {
+                finished.extend(done);
+            }
+            let free = if stopping {
+                0
+            } else {
+                concurrency - sending.len()
+            };
+            let mut meanwhile = Vec::new();
+            let stored = {
+                let mut storing = pin!(self.panics.caught(self.round(&finished, free)));
+                loop {
+                    tokio::select! {
+                        stored = &mut storing => break stored,
+                        Some(done) = sending.next() => meanwhile.extend(done),
+                    }
+                }
+            };
+            let taken = match stored {
+                Ok(Ok(taken)) => {
+                    finished.clear();
+                    Some(taken)
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "outlast worker step failed");
+                    None
+                }
+                Err(_) => None,
+            };
+            finished.append(&mut meanwhile);
+            if stopping && sending.is_empty() && (finished.is_empty() || taken.is_none()) {
+                return;
+            }
+            waits = finished.is_empty() || taken.is_none();
+            for claim in taken.into_iter().flatten() {
+                sending.push(self.carry(claim));
+            }
+        }
+    }
+
+    async fn carry(&self, claim: Claim) -> Option<Finished> {
+        let sent = self
+            .panics
+            .caught(async {
+                failpoint!(self, BEFORE_SEND);
+                let sent = self.send(&claim.message, true).await;
+                if sent.is_ok() {
+                    failpoint!(self, AFTER_SEND);
+                } else {
+                    failpoint!(self, BEFORE_RETRY);
+                }
+                sent
+            })
+            .await
+            .ok()?;
+        let retry = sent.err().map(|error| {
+            let (id, attempt) = (claim.message.id, claim.message.attempt);
+            tracing::warn!(message = %id, attempt, %error, "outbox transport failed");
+            (
+                self.config.backoff.delay(attempt).as_secs_f64(),
+                error.to_string(),
+            )
+        });
+        Some(Finished {
+            row: claim.row,
+            lease_token: claim.lease_token,
+            retry,
         })
-        .await;
+    }
+
+    async fn round(&self, finished: &[Finished], free: usize) -> Result<Vec<Claim>, sqlx::Error> {
+        if finished.is_empty() && free == 0 {
+            return Ok(Vec::new());
+        }
+        failpoint!(self, BEFORE_CLAIM);
+        if finished.is_empty() {
+            return self.claim(&self.pool, free).await;
+        }
+        let (failed, sent): (Vec<&Finished>, Vec<&Finished>) =
+            finished.iter().partition(|done| done.retry.is_some());
+        let mut tx = self.pool.begin().await?;
+        let mut stored = 0;
+        if !sent.is_empty() {
+            stored += sqlx::query(
+                "DELETE FROM outlast_outbox o \
+                 USING unnest($1::bigint[], $2::uuid[]) AS sent(id, lease_token) \
+                 WHERE o.id = sent.id AND o.lease_token = sent.lease_token",
+            )
+            .bind(sent.iter().map(|done| done.row).collect::<Vec<_>>())
+            .bind(sent.iter().map(|done| done.lease_token).collect::<Vec<_>>())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if !failed.is_empty() {
+            let (retry_in, errors): (Vec<f64>, Vec<&str>) = failed
+                .iter()
+                .filter_map(|done| done.retry.as_ref())
+                .map(|(retry_in, error)| (*retry_in, error.as_str()))
+                .unzip();
+            stored += sqlx::query(
+                "UPDATE outlast_outbox o \
+                 SET available_at = now() + make_interval(secs => failed.retry_in), \
+                     last_error = failed.error, lease_token = NULL, lease_until = NULL \
+                 FROM unnest($1::bigint[], $2::uuid[], $3::float8[], $4::text[]) \
+                      AS failed(id, lease_token, retry_in, error) \
+                 WHERE o.id = failed.id AND o.lease_token = failed.lease_token",
+            )
+            .bind(failed.iter().map(|done| done.row).collect::<Vec<_>>())
+            .bind(
+                failed
+                    .iter()
+                    .map(|done| done.lease_token)
+                    .collect::<Vec<_>>(),
+            )
+            .bind(retry_in)
+            .bind(errors)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        let claims = if free == 0 {
+            Vec::new()
+        } else {
+            self.claim(&mut *tx, free).await?
+        };
+        tx.commit().await?;
+        if !sent.is_empty() {
+            failpoint!(self, AFTER_DELETE);
+        }
+        if !failed.is_empty() {
+            failpoint!(self, AFTER_RETRY);
+        }
+        let taken_over = finished.len() as u64 - stored;
+        if taken_over > 0 {
+            tracing::warn!(
+                messages = taken_over,
+                "outbox messages were taken over while they were sent"
+            );
+        }
+        Ok(claims)
     }
 
     async fn send(&self, message: &Message, outliving_panics: bool) -> Result<(), BoxError> {
@@ -406,36 +603,45 @@ impl<T: Transport> Dispatcher<T> {
         }
     }
 
-    async fn claim(&self) -> Result<Option<Claim>, sqlx::Error> {
+    async fn claim(
+        &self,
+        executor: impl PgExecutor<'_>,
+        at_most: usize,
+    ) -> Result<Vec<Claim>, sqlx::Error> {
         let lease_token = Uuid::new_v4();
-        let row: Option<(i64, Uuid, String, String, Value, i32)> = sqlx::query_as(
-            "UPDATE outlast_outbox o \
-             SET lease_token = $1, lease_until = now() + make_interval(secs => $2), \
-                 attempts = o.attempts + 1 \
-             WHERE o.id = ( \
+        let rows: Vec<(i64, Uuid, String, String, Value, i32)> = sqlx::query_as(
+            "WITH head AS MATERIALIZED ( \
                  SELECT h.id FROM outlast_outbox h \
                  WHERE h.kind = ANY($3) AND h.available_at <= now() \
                    AND (h.lease_until IS NULL OR h.lease_until <= now()) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM outlast_outbox e WHERE e.key = h.key AND e.id < h.id) \
-                 ORDER BY h.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+                 ORDER BY h.id LIMIT $4 FOR UPDATE SKIP LOCKED) \
+             UPDATE outlast_outbox o \
+             SET lease_token = $1, lease_until = now() + make_interval(secs => $2), \
+                 attempts = o.attempts + 1 \
+             FROM head WHERE o.id = head.id \
              RETURNING o.id, o.message_id, o.key, o.kind, o.payload, o.attempts",
         )
         .bind(lease_token)
         .bind(self.config.lease.as_secs_f64())
         .bind(&self.kinds)
-        .fetch_optional(&self.pool)
+        .bind(i64::try_from(at_most).unwrap_or(i64::MAX))
+        .fetch_all(executor)
         .await?;
-        Ok(row.map(|(row, id, key, kind, payload, attempts)| Claim {
-            row,
-            message: Message {
-                id,
-                key,
-                kind,
-                payload,
-                attempt: attempts.unsigned_abs(),
-            },
-            lease_token,
-        }))
+        Ok(rows
+            .into_iter()
+            .map(|(row, id, key, kind, payload, attempts)| Claim {
+                row,
+                message: Message {
+                    id,
+                    key,
+                    kind,
+                    payload,
+                    attempt: attempts.unsigned_abs(),
+                },
+                lease_token,
+            })
+            .collect())
     }
 }

@@ -8,6 +8,7 @@ A transactional outbox in PostgreSQL. You publish a message in the transaction t
 - Each message is sent at least once. A dispatcher deletes a message only after the transport returns `Ok`.
 - Messages of one key are sent in the order of the commits that published them. `publish` takes a transaction-scoped lock on the key, so two transactions that publish for the same key commit one after the other.
 - At most one message per key is in flight. A dispatcher takes only the oldest message of a key, so a message that fails holds back the later messages of its key. Messages of other keys keep going.
+- `run` sends several messages at once, `DispatcherConfig::concurrency` of them, and still one of a key at a time.
 - One dispatcher at a time holds a message. A dispatcher takes it with `FOR UPDATE SKIP LOCKED` and holds it for `DispatcherConfig::lease`.
 - When a dispatcher dies or stalls past its lease, another dispatcher takes the message over. If the first dispatcher finishes later, its delete does not match the new lease token. `run_once` returns `Outcome::Fenced`.
 - A message that fails is retried after a delay that starts at `Backoff::first` and doubles up to `Backoff::max`. It is retried until it is sent.
@@ -76,6 +77,10 @@ async fn create_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 ```
 
+`run` sends as many messages at the same time as `DispatcherConfig::concurrency` says, each of another key, on the task that called it. It deletes the messages it sent, stores the retries of the ones that failed and takes the next ones in one transaction, so a dispatcher that sends many messages commits far less often than once for each. One dispatcher with a `concurrency` of 16 does the work of 16 dispatchers with fewer commits.
+
+A dispatcher that finds nothing asks again after `DispatcherConfig::poll_interval`. To send a message without that wait, take `Dispatcher::wake` before the dispatcher moves into its task and call `Wake::wake` after the transaction that published has committed. It reaches the dispatcher of this process only.
+
 `run_once` takes and sends at most one message and returns its `Outcome`. Use it in tests to drive a dispatcher one step at a time.
 
 `run` outlives a panic. A transport that panics is retried like one that returned an error, with `panicked: ` and the message of the panic as its error, and the dispatcher goes on with the other keys. `Dispatcher::panics` returns the count of the panics it outlived: take it before the dispatcher moves into its task, and serve it as a metric. `run_once` catches nothing, so a panic there unwinds into the caller and the message waits for its lease.
@@ -84,7 +89,7 @@ async fn create_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
 With the feature `failpoints` a dispatcher stops where a test tells it to, so the test names the place where the process dies. The feature brings the `fail-parallel` crate and is off by default: without it outlast holds no fail point and does not depend on `fail-parallel`. Give a registry to `Dispatcher::with_failpoints` and set a name of `outlast::outbox::failpoints` to `panic` in it. `tests/outbox_failpoints.rs` stops a dispatcher at each of them and checks that the message is still sent by the next dispatcher, at most twice.
 
-| Name | Where `run_once` is |
+| Name | Where the dispatcher is |
 | --- | --- |
 | `outbox-before-claim` | Before it takes a message. |
 | `outbox-before-send` | The lease is committed and the transport is not called yet. |

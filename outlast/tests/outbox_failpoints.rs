@@ -57,6 +57,7 @@ fn dispatcher(pool: PgPool, wire: &Wire) -> Dispatcher<Wire> {
                 first: Duration::from_secs(10),
                 max: Duration::from_secs(60),
             },
+            concurrency: 1,
         },
     )
 }

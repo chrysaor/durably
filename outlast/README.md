@@ -21,7 +21,7 @@ Every part relies on one PostgreSQL database and on the transaction you pass. A 
 
 ```toml
 [dependencies]
-outlast = "0.2"
+outlast = "0.3"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 Every part is on by default. To take only some of them:
 
 ```toml
-outlast = { version = "0.2", default-features = false, features = ["outbox", "inbox"] }
+outlast = { version = "0.3", default-features = false, features = ["outbox", "inbox"] }
 ```
 
 ## Example

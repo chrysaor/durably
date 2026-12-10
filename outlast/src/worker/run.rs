@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
+#[cfg(any(feature = "deadline", feature = "projection"))]
 use std::time::Duration;
 
 /// The number of panics that workers outlived. Every clone reads and adds to
@@ -85,6 +86,7 @@ impl std::error::Error for Panicked {}
 /// after a panic, which is counted in `panics`, the loop waits
 /// `poll_interval` before it calls `step` again. A step that has started
 /// always finishes before the loop returns.
+#[cfg(any(feature = "deadline", feature = "projection"))]
 pub async fn run_until<T, E, F, Fut>(
     poll_interval: Duration,
     shutdown: impl Future<Output = ()>,
@@ -123,6 +125,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(any(feature = "deadline", feature = "projection"))]
     #[tokio::test(start_paused = true)]
     async fn the_loop_works_without_pause_while_there_is_work_and_stops_on_shutdown() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -149,6 +152,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
+    #[cfg(any(feature = "deadline", feature = "projection"))]
     #[tokio::test(start_paused = true)]
     async fn a_step_that_has_started_finishes_when_the_shutdown_comes_in_its_middle() {
         let finished = Arc::new(AtomicUsize::new(0));
@@ -172,6 +176,7 @@ mod tests {
         assert_eq!(finished.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(any(feature = "deadline", feature = "projection"))]
     #[tokio::test(start_paused = true)]
     async fn a_step_that_panics_is_counted_and_called_again_after_the_poll_interval() {
         let calls = Arc::new(AtomicUsize::new(0));

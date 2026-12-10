@@ -11,6 +11,7 @@
 //! | `saga` | [`saga`] | Runs state machines whose steps each commit in one transaction with their messages and deadline. |
 //! | `events` | [`events`] | Appends events to streams in your transaction and reads every event in an order that never skips one. |
 //! | `projection` | [`projection`] | Follows every event for a named read model, with its position in the transaction of the rows and a lease. |
+//! | `projection` | [`relay`] | Follows every event for a named relay and delivers it to the outside at least once, with no connection held while it delivers. |
 //!
 //! The tables come from the `MIGRATIONS` of each module. [`migrations`]
 //! returns those of every module the features turn on, in the order they
@@ -31,6 +32,8 @@ pub mod inbox;
 pub mod outbox;
 #[cfg(feature = "projection")]
 pub mod projection;
+#[cfg(feature = "projection")]
+pub mod relay;
 #[cfg(feature = "saga")]
 pub mod saga;
 
